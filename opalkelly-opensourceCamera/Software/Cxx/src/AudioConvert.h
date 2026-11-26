@@ -40,6 +40,7 @@ constexpr int kAudioFormatFrameBytes = 192;   // 64 x 24 bit
 struct AudioRecordFormat {
     int decimation = 1;    // 1, 2, 4 or 8
     int bits = 24;         // 24 or 16
+    bool flac = false;     // 8 FLAC files of 8 channels (lossless, ~40-60 % smaller) instead of one WAV file (needs ffmpeg, see AudioFlac.h)
 
     bool valid() const { return (decimation == 1 || decimation == 2 || decimation == 4 || decimation == 8) && (bits == 24 || bits == 16); }
     bool isCopy() const { return decimation == 1 && bits == 24; }

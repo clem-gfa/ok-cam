@@ -161,6 +161,17 @@ public:
 };
 using AudioSinkFactory = std::function<std::unique_ptr<IAudioFileSink>(const std::string& path)>;
 
+// FLAC recording (AudioFlac.h): one segment = 8 files of 8 channels (FLAC stops at 8 channels), written through ONE sink that
+// receives the interleaved 64-channel frames. `base` is the path without extension (<session>_NNN); the sink adds _ch01-08.flac...
+struct AudioFlacParams {
+    std::string base;
+    uint32_t sampleRate = 0;       // of the files (after decimation)
+    int bits = 24;                 // 16 or 24
+    uint64_t timeReference = 0;    // samples from the FPGA clock origin to the first sample (as the BWF bext of the WAV files)
+    std::string originationDate, originationTime;
+};
+using AudioFlacSinkFactory = std::function<std::unique_ptr<IAudioFileSink>(const AudioFlacParams&)>;
+
 class FileAudioSink : public IAudioFileSink {
 public:
     explicit FileAudioSink(const std::string& path) {
@@ -346,8 +357,9 @@ public:
     // Writes <dir>/<session>_<n>.wav and .csv through `factory` (default: files). Call from any thread.
     // `format`: lower sample rate and / or 16 bits to shrink the files (see AudioConvert.h); default: the 24-bit stream as is.
     void startRecording(const std::string& dir, const std::string& session, AudioSinkFactory factory = defaultAudioSinkFactory(),
-                        AudioRecordFormat format = AudioRecordFormat()) {
+                        AudioRecordFormat format = AudioRecordFormat(), AudioFlacSinkFactory flacFactory = nullptr) {
         if (!format.valid()) throw std::invalid_argument("unsupported audio recording format");
+        if (format.flac && !flacFactory) throw std::invalid_argument("FLAC recording needs a FLAC sink factory (AudioFlac.h)");
         stopRecording();
         startWriter();
         RecPtr rec = std::make_shared<Recording>();
@@ -355,6 +367,7 @@ public:
         rec->session = session;
         rec->factory = std::move(factory);
         rec->format = format;
+        rec->flacFactory = std::move(flacFactory);
         if (!format.isCopy()) rec->converter = std::make_unique<AudioConverter>(format);
         {
             std::lock_guard<std::mutex> l(m_mx);
@@ -498,11 +511,13 @@ private:
         std::vector<std::string> csv;
         uint64_t timeReference = 0;       // BWF bext: samples (at the file's rate) from the FPGA clock origin to the first sample
         std::string bextDate, bextTime;
+        bool flac = false;
     };
     struct Recording {
         std::string dir, session;
         AudioSinkFactory factory;
         AudioRecordFormat format;
+        AudioFlacSinkFactory flacFactory;
         std::unique_ptr<AudioConverter> converter;   // writer thread only; null = copy
         int segment = 0;
         std::shared_ptr<Segment> current;
@@ -568,12 +583,12 @@ private:
         std::snprintf(name, sizeof name, "_%03d", rec->segment);
         auto seg = std::make_shared<Segment>();
         const std::string base = (std::filesystem::path(rec->dir) / (rec->session + name)).string();
-        seg->wavPath = base + ".wav";
+        seg->wavPath = rec->format.flac ? base + "_ch01-08.flac" : base + ".wav";     // (FLAC: the first of the 8 files)
         seg->csvPath = base + ".csv";
-        seg->sink = rec->factory(seg->wavPath);
+        seg->flac = rec->format.flac;
+        if (!rec->format.flac) seg->sink = rec->factory(seg->wavPath);
         seg->chunk.assign(kAudioRecChunkBytes, 0);
         seg->csv.push_back("seq,ts,first_frame,video_frames,video_ts,lost_before");
-        // placeholder header, rewritten at the end; written straight by the writer thread (it must not go through the converter)
         seg->timeReference = firstTs / (uint64_t(kAudioTicksPerFrame) * uint64_t(rec->format.decimation));   // samples of the file since the clock origin
         {
             char d[16] = "", t[16] = "";
@@ -583,6 +598,18 @@ private:
             seg->bextDate = d;
             seg->bextTime = t;
         }
+        if (rec->format.flac) {                      // FLAC: no header to write or rewrite, the sink is created here (8 encoders)
+            AudioFlacParams p;
+            p.base = base;
+            p.sampleRate = m_sampleRate / uint32_t(rec->format.decimation);
+            p.bits = rec->format.bits;
+            p.timeReference = seg->timeReference;
+            p.originationDate = seg->bextDate;
+            p.originationTime = seg->bextTime;
+            seg->sink = rec->flacFactory(p);
+            return seg;
+        }
+        // placeholder header, rewritten at the end; written straight by the writer thread (it must not go through the converter)
         std::vector<uint8_t> hdr = buildWavHeader(0, m_sampleRate / uint32_t(rec->format.decimation), rec->format.bytesPerSample(),
                                                   seg->timeReference, seg->bextDate, seg->bextTime);
         post([this, rec, seg, hdr = std::move(hdr)]() {
@@ -641,10 +668,12 @@ private:
         post([this, rec, seg]() {
             try {
                 if (recFailed(*rec)) { seg->sink->close(); return; }
-                const std::vector<uint8_t> hdr = buildWavHeader(seg->outFrames * uint64_t(rec->format.bytesPerFrame()),
-                                                                m_sampleRate / uint32_t(rec->format.decimation), rec->format.bytesPerSample(),
-                                                                seg->timeReference, seg->bextDate, seg->bextTime);
-                seg->sink->overwrite(0, hdr.data(), hdr.size());
+                if (!seg->flac) {
+                    const std::vector<uint8_t> hdr = buildWavHeader(seg->outFrames * uint64_t(rec->format.bytesPerFrame()),
+                                                                    m_sampleRate / uint32_t(rec->format.decimation), rec->format.bytesPerSample(),
+                                                                    seg->timeReference, seg->bextDate, seg->bextTime);
+                    seg->sink->overwrite(0, hdr.data(), hdr.size());
+                }
                 seg->sink->close();
                 {
                     std::ofstream csv(seg->csvPath, std::ios::trunc);

@@ -91,6 +91,7 @@ private:
     wxTextCtrl* m_prefix = nullptr;
     wxChoice* m_recRate = nullptr;
     wxChoice* m_recBits = nullptr;
+    wxChoice* m_recContainer = nullptr;
     wxStaticText* m_recInfo = nullptr;
     okcli::MicCounters m_counters;
     bool m_haveCounters = false;

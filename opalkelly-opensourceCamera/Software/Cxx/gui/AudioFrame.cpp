@@ -7,6 +7,8 @@
 
 #include "AudioFrame.h"
 
+#include "AudioFlac.h"
+
 #include <algorithm>
 #include <chrono>
 #include <ctime>
@@ -129,6 +131,12 @@ AudioFrame::AudioFrame(wxWindow* parent, Actions actions, std::shared_ptr<okcli:
     m_recBits = new wxChoice(root, wxID_ANY);
     for (const char* s : {"24", "16"}) m_recBits->Append(s);
     bar2->Add(m_recBits, 0, wxRIGHT, 10);
+    m_recContainer = new wxChoice(root, wxID_ANY);
+    m_recContainer->Append("WAV (1 file)");
+    m_recContainer->Append("FLAC (8 files)");
+    m_recContainer->SetToolTip("FLAC is lossless and usually 40-60 % smaller than WAV: 64 channels are written as 8 files of 8 channels "
+                               "(FLAC stops at 8 channels), through ffmpeg (about half a core of CPU). Needs ffmpeg.");
+    bar2->Add(m_recContainer, 0, wxRIGHT, 10);
     m_recInfo = new wxStaticText(root, wxID_ANY, "");
     bar2->Add(m_recInfo, 0, wxALIGN_CENTRE_VERTICAL);
     col->Add(bar2, 0, wxLEFT | wxRIGHT | wxBOTTOM, 8);
@@ -153,10 +161,11 @@ AudioFrame::AudioFrame(wxWindow* parent, Actions actions, std::shared_ptr<okcli:
     auto recFormatChanged = [this](wxCommandEvent&) {
         static const int kDec[] = {1, 2, 4, 8};
         const int i = m_recRate->GetSelection();
-        m_rec->setAudioFormat(kDec[(i >= 0 && i < 4) ? i : 0], m_recBits->GetSelection() == 1 ? 16 : 24);
+        m_rec->setAudioFormat(kDec[(i >= 0 && i < 4) ? i : 0], m_recBits->GetSelection() == 1 ? 16 : 24, m_recContainer->GetSelection() == 1);
     };
     m_recRate->Bind(wxEVT_CHOICE, recFormatChanged);
     m_recBits->Bind(wxEVT_CHOICE, recFormatChanged);
+    m_recContainer->Bind(wxEVT_CHOICE, recFormatChanged);
     ShowRecFormat();
     m_rec->listeners.push_back([this]() { ShowRecFormat(); });
     m_prefix->Bind(wxEVT_TEXT, [this](wxCommandEvent&) { m_rec->setPrefix(m_prefix->GetValue().ToStdString(wxConvUTF8)); });
@@ -212,6 +221,7 @@ AudioRecordFormat AudioFrame::SelectedFormat() const {
     AudioRecordFormat f;
     f.decimation = m_rec->audioDecimation;
     f.bits = m_rec->audioBits;
+    f.flac = m_rec->audioFlac;
     return f.valid() ? f : AudioRecordFormat();
 }
 
@@ -220,16 +230,27 @@ void AudioFrame::ShowRecFormat() {
     const AudioRecordFormat f = SelectedFormat();
     m_recRate->SetSelection(f.decimation == 2 ? 1 : f.decimation == 4 ? 2 : f.decimation == 8 ? 3 : 0);
     m_recBits->SetSelection(f.bits == 16 ? 1 : 0);
+    m_recContainer->SetSelection(f.flac ? 1 : 0);
     const double bps = f.bytesPerSecond(kAudioTickHz / kAudioTicksPerFrame);
-    m_recInfo->SetLabel(wxString::Format("= %.1f MB/s, %.1f GB per hour", bps / 1e6, bps * 3600 / 1e9));
+    if (f.flac) m_recInfo->SetLabel(wxString::Format("= %.1f MB/s before FLAC (usually 40-60 %% of it)", bps / 1e6));
+    else m_recInfo->SetLabel(wxString::Format("= %.1f MB/s, %.1f GB per hour", bps / 1e6, bps * 3600 / 1e9));
 }
 
 bool AudioFrame::StartRecordingWith(const std::string& dir, const std::string& session, std::string& why) {
     if (!m_audio) { why = "the microphones are not running"; return false; }
     const AudioRecordFormat fmt = SelectedFormat();
     if (!audioDiskSpaceOk(dir, 60, why, fmt.bytesPerSecond(m_audio->sampleRate()))) return false;
+    if (fmt.flac) {                                  // FLAC needs ffmpeg with its FLAC encoder
+        const std::string problem = ffmpegFlacProblem(m_rec->ffmpegPath);
+        if (!problem.empty()) { why = problem; return false; }
+    }
     if (m_rec->persist) m_rec->persist();
-    m_audio->startRecording(dir, session, defaultAudioSinkFactory(), fmt);
+    try {
+        m_audio->startRecording(dir, session, defaultAudioSinkFactory(), fmt, fmt.flac ? defaultAudioFlacFactory(m_rec->ffmpegPath) : nullptr);
+    } catch (const std::exception& e) {
+        why = e.what();
+        return false;
+    }
     m_msg->SetLabel("");
     UpdateButtons();
     return true;
@@ -274,6 +295,7 @@ void AudioFrame::UpdateButtons() {
     m_recBtn->SetLabel(rec ? "Stop recording" : "Record");
     m_recBtn->Enable(m_running && m_audio);
     m_recRate->Enable(!rec);          // the format of a recording in progress cannot change
+    m_recContainer->Enable(!rec);
     m_recBits->Enable(!rec);
 }
 

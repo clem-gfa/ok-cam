@@ -57,6 +57,8 @@ struct RecordingSettings {
     std::string dir;                                   // last folder used (empty: ask)
     int audioDecimation = 1;                           // audio files: 1, 2, 4, 8 (sample rate / N)
     int audioBits = 24;                                // audio files: 24 or 16 bits
+    bool audioFlac = false;                            // audio files: 8 FLAC files (lossless, smaller) instead of one WAV
+    std::string ffmpegPath;                            // ffmpeg chosen by the user ("": PATH / usual places), needed for FLAC and for the video
     std::vector<std::function<void()>> listeners;      // called after a change (GUI thread)
     std::function<void()> persist;                     // called when a recording starts: the owner saves the settings
 
@@ -70,10 +72,11 @@ struct RecordingSettings {
         dir = d;
         notify();
     }
-    void setAudioFormat(int decimation, int bits) {
-        if (decimation == audioDecimation && bits == audioBits) return;
+    void setAudioFormat(int decimation, int bits, bool flac = false) {
+        if (decimation == audioDecimation && bits == audioBits && flac == audioFlac) return;
         audioDecimation = decimation;
         audioBits = bits;
+        audioFlac = flac;
         notify();
     }
     void notify() { for (auto& l : listeners) l(); }

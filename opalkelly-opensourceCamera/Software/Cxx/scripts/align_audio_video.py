@@ -7,7 +7,7 @@ Principe : l'horloge FPGA (ticks de 99,96 MHz) est commune a l'audio et a la vid
     debuts de trame video, numero -> instant ;
   * chaque ligne de <session>_video.csv porte `sof_count` : le numero de debut de trame que le FPGA avait compte quand le PC a
     lu l'image. L'image a ete exposee `latency` debuts de trame plus tot (constante de quelques images) : n = sof_count - latency ;
-  * un instant T (ticks) correspond dans un fichier WAV a l'echantillon  first_frame + (T - ts) / (528 * decimation).
+  * un instant T (ticks) correspond dans un fichier WAV (ou dans chacun des 8 FLAC d'un segment : meme indice) a l'echantillon  first_frame + (T - ts) / (528 * decimation).
 
 Usage :
   align_audio_video.py SESSION [--latency N] [--out aligned.csv]
@@ -32,6 +32,14 @@ def wav_rate(path):
     return struct.unpack_from("<I", h, 60)[0]           # nSamplesPerSec du chunk fmt (le bext suit, l audio commence a 714 octets)
 
 
+def flac_rate(path):
+    with open(path, "rb") as f:
+        h = f.read(22)
+    if h[:4] != b"fLaC":
+        raise ValueError("pas un fichier FLAC : " + path)
+    return (h[18] << 12) | (h[19] << 4) | (h[20] >> 4)       # STREAMINFO : frequence d'echantillonnage sur 20 bits
+
+
 class AudioIndex:
     """Paquets de tous les segments + table des debuts de trame video."""
 
@@ -39,8 +47,9 @@ class AudioIndex:
         self.segments = sorted(glob.glob(session + "_[0-9][0-9][0-9].csv"))
         if not self.segments:
             sys.exit("aucun fichier %s_NNN.csv" % session)
-        wav0 = self.segments[0][:-4] + ".wav"
-        rate = wav_rate(wav0) if os.path.exists(wav0) else 189318
+        wav0 = self.segments[0][:-4] + ".wav"                 # enregistrement WAV, ou 8 fichiers FLAC (<segment>_ch01-08.flac)
+        flac0 = self.segments[0][:-4] + "_ch01-08.flac"
+        rate = wav_rate(wav0) if os.path.exists(wav0) else flac_rate(flac0) if os.path.exists(flac0) else 189318
         self.decimation = max(1, round(189318 / rate))
         self.tps = TICKS_PER_SAMPLE * self.decimation     # ticks par echantillon du fichier
         self.packets = []                                  # (ts, segment, first_frame, nsamples_in_file)

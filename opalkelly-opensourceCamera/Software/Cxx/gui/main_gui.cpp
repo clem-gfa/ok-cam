@@ -555,6 +555,8 @@ inline std::shared_ptr<okcli::RecordingSettings> load() {
     r->audioDecimation = std::atoi(read("rec/adec", "1").c_str());
     r->audioBits = std::atoi(read("rec/abits", "24").c_str());
     if (!okcli::AudioRecordFormat{r->audioDecimation, r->audioBits}.valid()) { r->audioDecimation = 1; r->audioBits = 24; }
+    r->audioFlac = read("rec/aflac", "0") == "1";
+    r->ffmpegPath = read("rec/ffmpeg");
     return r;
 }
 }  // namespace recprefs
@@ -1352,6 +1354,7 @@ private:
         recprefs::write("rec/dir", m_recSettings->dir);
         recprefs::write("rec/adec", std::to_string(m_recSettings->audioDecimation));
         recprefs::write("rec/abits", std::to_string(m_recSettings->audioBits));
+        recprefs::write("rec/aflac", m_recSettings->audioFlac ? "1" : "0");
         if (m_vidQuality) recprefs::write("rec/vquality", std::to_string(m_vidQuality->GetSelection()));
         if (m_vidScale) recprefs::write("rec/vscale", std::to_string(m_vidScale->GetSelection()));
         if (m_vidRate) recprefs::write("rec/vrate", std::to_string(m_vidRate->GetSelection()));
@@ -1387,7 +1390,7 @@ private:
             if (fd.ShowModal() == wxID_OK) {
                 opt.ffmpegPath = fd.GetPath().ToStdString(wxConvUTF8);
                 started = m_worker->Video().start(m_recSettings->dir, session, opt, why);
-                if (started) recprefs::write("rec/ffmpeg", opt.ffmpegPath);
+                if (started) { recprefs::write("rec/ffmpeg", opt.ffmpegPath); m_recSettings->ffmpegPath = opt.ffmpegPath; }
             }
         }
         if (!started ||

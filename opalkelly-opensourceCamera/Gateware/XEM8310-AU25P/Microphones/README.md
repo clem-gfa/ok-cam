@@ -245,3 +245,20 @@ Réponse spatiale du réseau (`tests/array_response.cpp`, onde plane, sans bruit
 - Au-delà du champ caméra, les lobes fantômes de la bande haute deviennent visibles (−9 dB à 40 kHz) : ils sont invisibles dans l'image seule.
   À haute fréquence, un maximum loin de l'axe est plus incertain : le confirmer dans une bande plus basse.
 - Les directions rasantes (> 75°) sont très élargies et sensibles à tout le reste (réflexions sur la carte, câbles) : la limite du mode est ±75°.
+
+### Enregistrement FLAC (application C++, liste « WAV / FLAC » de la fenêtre Microphones)
+
+FLAC est sans perte et ne dépasse pas 8 canaux par flux : un segment de 60 s devient **8 fichiers de 8 canaux**
+(`<session>_000_ch01-08.flac` … `_ch57-64.flac`, le fichier k contient les micros 8k+1 à 8k+8 dans l'ordre), chacun produit par un processus
+`ffmpeg` (encodeur FLAC natif, niveau 5) qui reçoit ses 8 voies sur un tube (`src/AudioFlac.h`). Le CSV du segment est le même que pour le WAV
+(`first_frame` = indice d'échantillon dans chacun des 8 fichiers) ; la décimation et le passage à 16 bits se combinent avec FLAC.
+- **Place** : mesure sur 8 voies synthétiques (tonalité + bruit de ~12 bits eff.) : 53 à 57 % du PCM. Pour les vrais micros cela dépend de leur
+  plancher de bruit (surtout en ultrasons, où le bruit de mise en forme du sigma-delta monte) : comparer les tailles sur un vrai enregistrement.
+- **CPU** : environ 6 % d'un cœur par fichier de 8 voies (≈ 50 % d'un cœur pour les 8, Xeon 2,1 GHz) ; les niveaux 0 à 8 de FLAC donnent presque la même
+  taille (63 % au niveau 0, 57 % à partir de 3) : le niveau 5 est un bon compromis.
+- **Vérifié** : aller-retour sans perte bit à bit avec un vrai ffmpeg, enregistrement complet par `AudioCapture` en 24 et 16 bits (3 segments, 24 fichiers,
+  pas de WAV), refus clair si ffmpeg ou son encodeur FLAC manque.
+- **Pas de TimeReference BWF** dans FLAC : les éditeurs ne lisent pas de timecode des FLAC. Les fichiers portent des commentaires Vorbis
+  (`time_reference`, `fpga_tick_hz`, micros contenus) ; l'alignement audio/vidéo passe par le CSV (`scripts/align_audio_video.py` lit la fréquence d'un
+  WAV ou d'un FLAC).
+- Un lecteur affichera 7.1 (FL, FR, FC...) : c'est l'étiquette de canal que FLAC impose à 8 voies, sans rapport avec les micros.
