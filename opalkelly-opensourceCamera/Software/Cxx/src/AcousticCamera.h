@@ -95,6 +95,7 @@ struct AcousticSettings {
     double hfovDeg = 62.2;               // horizontal field of view of the camera (IMX219: 62.2 degrees)
     double aspect = 16.0 / 9.0;          // image width / height: gives the vertical field of view
     int gridW = 48, gridH = 27;          // directions computed (the display interpolates)
+    double extent = 1.0;                 // wide field: the map spans `extent` times the tangent range of the camera (1 = the image only)
     double speedOfSound = 343.0;         // m/s
     bool flipX = false, flipY = false;
 };
@@ -108,6 +109,7 @@ struct AcousticMap {
     float levelDb = -200;                // mean power per microphone in the band, dB re full scale (24 bit) squared
     std::vector<float> power;            // w * h, linear power (arbitrary but constant unit: what the baseline is made of)
     float tanX = 0, tanY = 0;            // tangents of the half fields of view the grid spans
+    double extent = 1.0, hfovDeg = 62.2; // what the grid covers: `extent` times the image (see AcousticSettings), camera field of view
     bool baselineApplied = false;        // the map shows what exceeds the baseline (see AcousticBaseline)
     bool empty = false;                  // nothing above the baseline (or no signal): the map is blank
     float snrDb = 0;                     // with a baseline: the live maximum over the baseline at the same place, dB
@@ -212,7 +214,8 @@ public:
             }
 
         const auto geo = darwinMicGeometry(s.flipX, s.flipY);
-        const double tx = std::tan(s.hfovDeg * acoustic_detail::kPi / 360.0);
+        const double ext = std::max(1.0, s.extent);
+        const double tx = std::tan(s.hfovDeg * acoustic_detail::kPi / 360.0) * ext;       // tangent range of the map (camera x extent)
         const double ty = tx / std::max(0.1, s.aspect);
         out.w = s.gridW; out.h = s.gridH;
         std::vector<float> power(std::size_t(s.gridW) * s.gridH, 0.0f);
@@ -252,6 +255,7 @@ public:
 
         out.power = std::move(power);
         out.tanX = float(tx); out.tanY = float(ty);
+        out.extent = ext; out.hfovDeg = s.hfovDeg;
         out.baselineApplied = false; out.snrDb = 0;
         acoustic_detail::finishMap(out);
         // mean power per microphone and bin, from the window-compensated spectra (Hann: sum w^2 = 3/8 N), dB re (2^23)^2
@@ -299,7 +303,7 @@ struct AcousticBaseline {
 };
 
 inline bool sameBeamSettings(const AcousticSettings& a, const AcousticSettings& b) {
-    return a.fLo == b.fLo && a.fHi == b.fHi && a.hfovDeg == b.hfovDeg && a.aspect == b.aspect && a.gridW == b.gridW &&
+    return a.fLo == b.fLo && a.fHi == b.fHi && a.hfovDeg == b.hfovDeg && a.aspect == b.aspect && a.extent == b.extent && a.gridW == b.gridW &&
            a.gridH == b.gridH && a.speedOfSound == b.speedOfSound && a.flipX == b.flipX && a.flipY == b.flipY;
 }
 

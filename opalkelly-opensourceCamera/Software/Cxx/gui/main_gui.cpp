@@ -833,6 +833,13 @@ private:
             m_acRange->SetToolTip("Dynamic range of the colour map below the maximum");
             m_acFlipX = new wxCheckBox(host, wxID_ANY, "flip X");
             m_acFlipY = new wxCheckBox(host, wxID_ANY, "flip Y");
+            m_acWide = new wxCheckBox(host, wxID_ANY, "wide field");
+            m_acWide->SetToolTip("Map the whole front hemisphere around the camera image (the microphones hear much wider than the camera sees). "
+                                 "The image is drawn small in the middle with a graticule in degrees. Beams get wider and ghost lobes more visible away from the axis.");
+            m_acWideLimit = new wxChoice(host, wxID_ANY);
+            for (const char* r : {"+-45 deg", "+-60 deg", "+-75 deg"}) m_acWideLimit->Append(r);
+            m_acWideLimit->SetSelection(1);
+            m_acWideLimit->SetToolTip("Horizontal limit of the wide map");
             m_acFlipX->SetToolTip("Tick if a source on the right of the image appears on the left");
             m_acFlipY->SetToolTip("Tick if a source at the top of the image appears at the bottom");
             m_acFov = new wxSpinCtrlDouble(host, wxID_ANY, "", wxDefaultPosition, wxDefaultSize, wxSP_ARROW_KEYS, 20.0, 140.0, 62.2, 0.5);
@@ -862,7 +869,9 @@ private:
                 column->Add(row2, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, FromDIP(6));
                 auto* row3 = new wxBoxSizer(wxHORIZONTAL);
                 row3->Add(m_acFlipX, 0, wxRIGHT, FromDIP(10));
-                row3->Add(m_acFlipY, 0);
+                row3->Add(m_acFlipY, 0, wxRIGHT, FromDIP(10));
+                row3->Add(m_acWide, 0, wxALIGN_CENTRE_VERTICAL | wxRIGHT, FromDIP(6));
+                row3->Add(m_acWideLimit, 0, wxALIGN_CENTRE_VERTICAL);
                 column->Add(row3, 0, wxLEFT | wxRIGHT | wxTOP, FromDIP(6));
                 auto* row4 = new wxBoxSizer(wxHORIZONTAL);
                 row4->Add(m_acBaseBtn, 0, wxRIGHT, FromDIP(6));
@@ -881,8 +890,8 @@ private:
             m_acSub->Bind(wxEVT_CHECKBOX, [this](wxCommandEvent&) { applyAcousticSubtract(); });
             m_acMargin->Bind(wxEVT_CHOICE, [this](wxCommandEvent&) { applyAcousticSubtract(); });
             m_acChk->Bind(wxEVT_CHECKBOX, [this](wxCommandEvent& e) { setAcousticCamera(e.IsChecked()); });
-            for (wxChoice* c : {m_acBand, m_acRange}) c->Bind(wxEVT_CHOICE, [this](wxCommandEvent&) { applyAcousticSettings(); });
-            for (wxCheckBox* c : {m_acFlipX, m_acFlipY}) c->Bind(wxEVT_CHECKBOX, [this](wxCommandEvent&) { applyAcousticSettings(); });
+            for (wxChoice* c : {m_acBand, m_acRange, m_acWideLimit}) c->Bind(wxEVT_CHOICE, [this](wxCommandEvent&) { applyAcousticSettings(); });
+            for (wxCheckBox* c : {m_acFlipX, m_acFlipY, m_acWide}) c->Bind(wxEVT_CHECKBOX, [this](wxCommandEvent&) { applyAcousticSettings(); });
             m_acFov->Bind(wxEVT_SPINCTRLDOUBLE, [this](wxSpinDoubleEvent&) { applyAcousticSettings(); });
             // Object detection (YOLO26n, ONNX Runtime): boxes drawn over the image, not recorded in the video
             m_detectChk = new wxCheckBox(host, wxID_ANY, "Detect objects");
@@ -1476,6 +1485,16 @@ private:
         s.aspect = m_acAspect;
         s.flipX = m_acFlipX && m_acFlipX->GetValue();
         s.flipY = m_acFlipY && m_acFlipY->GetValue();
+        if (m_acWide && m_acWide->GetValue()) {
+            // wide field: the map spans `extent` times the tangent range of the image, up to the chosen horizontal limit, with a coarser
+            // grid per degree (32 cells across the camera field instead of 48) to keep the computation light
+            static const double kLimits[] = {45.0, 60.0, 75.0};
+            const int l = m_acWideLimit ? m_acWideLimit->GetSelection() : 1;
+            const double tx = std::tan(s.hfovDeg * 3.14159265358979 / 360.0);
+            s.extent = std::max(1.0, std::tan(kLimits[(l >= 0 && l < 3) ? l : 1] * 3.14159265358979 / 180.0) / tx);
+            s.gridW = std::max(32, std::min(160, int(std::lround(32 * s.extent))));
+            s.gridH = std::max(18, std::min(90, int(std::lround(18 * s.extent))));
+        }
         return s;
     }
     double acousticRangeDb() const {
@@ -1551,7 +1570,7 @@ private:
         }
         if (m.sequence == m_acSeq) return;
         m_acSeq = m.sequence;
-        m_viewport->SetOverlay(okcli::colorizeMap(m, acousticRangeDb()), m.w, m.h);
+        m_viewport->SetOverlay(okcli::colorizeMap(m, acousticRangeDb()), m.w, m.h, m.extent, m.hfovDeg);
         const double xn = (m.peakX + 0.5) / m.w * 2 - 1, yn = (m.peakY + 0.5) / m.h * 2 - 1;
         // the marker: with a baseline as soon as something exceeds it, otherwise when the maximum stands out of a diffuse sound
         const bool mark = m.baselineApplied ? !m.empty : m.contrastDb > 3.0f;
@@ -1733,7 +1752,8 @@ private:
     wxSpinCtrl* m_vidLatency = nullptr;
     wxCheckBox* m_acChk = nullptr;
     wxChoice *m_acBand = nullptr, *m_acRange = nullptr;
-    wxCheckBox *m_acFlipX = nullptr, *m_acFlipY = nullptr;
+    wxCheckBox *m_acFlipX = nullptr, *m_acFlipY = nullptr, *m_acWide = nullptr;
+    wxChoice* m_acWideLimit = nullptr;
     wxSpinCtrlDouble* m_acFov = nullptr;
     wxStaticText* m_acInfo = nullptr;
     wxButton *m_acBaseBtn = nullptr, *m_acBaseClear = nullptr;

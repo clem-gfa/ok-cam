@@ -34,7 +34,9 @@ public:
     void SetDetections(const okcli::DetectionResult& r) { m_det = r; Refresh(false); }
     // Acoustic camera: a colour map (RGBA, w x h cells) laid over the image, scaled to it, plus a marker at the maximum
     // (normalised image coordinates -1..1) with a text. GUI thread only.
-    void SetOverlay(const std::vector<uint8_t>& rgba, int w, int h);
+    // `extent` > 1 (acoustic wide field): the map covers `extent` times the width and height of the image, which is then drawn small
+    // in its middle with a frame and a graticule in degrees (tan of the angle = position in the plane of the image).
+    void SetOverlay(const std::vector<uint8_t>& rgba, int w, int h, double extent = 1.0, double hfovDeg = 62.2);
     void SetOverlayMarker(bool show, double xn, double yn, const wxString& label);
     void ClearOverlay();
     void ClearDetections() { m_det = okcli::DetectionResult(); Refresh(false); }
@@ -49,6 +51,7 @@ private:
     okcli::DetectionResult m_det;
     std::vector<uint8_t> m_ovRgb, m_ovAlpha;      // the overlay split into colour and opacity (wxImage wants them apart)
     int m_ovW = 0, m_ovH = 0;
+    double m_ovExtent = 1.0, m_ovHfov = 62.2;
     wxBitmap m_ovBitmap;                          // the overlay scaled to the image as displayed (cache)
     wxSize m_ovBitmapSize;
     bool m_ovMarker = false;

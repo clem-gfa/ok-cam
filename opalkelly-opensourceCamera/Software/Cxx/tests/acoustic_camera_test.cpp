@@ -125,6 +125,39 @@ int main() {
         std::cout << "35 kHz source -> cell (" << map.peakX << ", " << map.peakY << "), expected (" << gx << ", " << gy << ")\n";
         assert(std::abs(map.peakX - gx) <= 1 && std::abs(map.peakY - gy) <= 1);
     }
+    // ---- wide field: sources far outside the camera image are located too (the array hears the whole front hemisphere) ----------------------------------
+    {
+        AcousticSettings s;
+        const double tx0 = std::tan(s.hfovDeg * acoustic_detail::kPi / 360.0);
+        AcousticSettings w = s;
+        w.extent = std::tan(60.0 * acoustic_detail::kPi / 180.0) / tx0;             // +-60 degrees horizontally
+        w.gridW = int(std::lround(32 * w.extent)); w.gridH = int(std::lround(18 * w.extent));
+        Beamformer bf(FS);
+        const auto geo = darwinMicGeometry();
+        struct Dir { double az, el; };
+        for (const Dir d : {Dir{50, 0}, Dir{-45, 10}, Dir{20, -30}, Dir{0, 0}, Dir{-55, -25}}) {
+            const double a = d.az * acoustic_detail::kPi / 180, e = d.el * acoustic_detail::kPi / 180;
+            const double dx = std::sin(a) * std::cos(e), dy = -std::sin(e);       // y down
+            std::vector<int32_t> sig(Beamformer::kFramesNeeded * 64);
+            const double fr[] = {9100, 10900, 13300, 15700, 17900};
+            for (std::size_t i = 0; i < Beamformer::kFramesNeeded; i++)
+                for (int m = 0; m < 64; m++) {
+                    const double t = double(i) / FS + (geo[std::size_t(m)].x * dx + geo[std::size_t(m)].y * dy) * 1e-3 / C;
+                    double v = 0; for (int k = 0; k < 5; k++) v += 400000.0 * std::sin(2 * acoustic_detail::kPi * fr[k] * t + k);
+                    sig[i * 64 + std::size_t(m)] = int32_t(std::lround(v));
+                }
+            AcousticMap map;
+            assert(bf.compute(sig.data(), Beamformer::kFramesNeeded, w, map));
+            std::cout << "wide: source az " << d.az << " el " << d.el << " -> az " << map.azimuthDeg << " el " << map.elevationDeg << " (" << map.w << "x" << map.h
+                      << " cells, " << map.computeMs << " ms)\n";
+            assert(std::fabs(map.azimuthDeg - d.az) < 5.0 && std::fabs(map.elevationDeg - d.el) < 5.0);
+            assert(map.extent > 2.5 && map.hfovDeg == s.hfovDeg);
+            AcousticMap narrow;
+            assert(bf.compute(sig.data(), Beamformer::kFramesNeeded, s, narrow));
+            if (std::fabs(d.az) > 40) assert(std::fabs(narrow.azimuthDeg) <= 31.2);     // the image-only map cannot even show it
+        }
+        assert(!sameBeamSettings(s, w));                                              // a baseline measured without the wide field is discarded
+    }
     // ---- colours: transparent below the range, opaque red at the peak
     {
         AcousticMap m; m.w = 3; m.h = 1; m.db = {0.0f, -3.0f, -30.0f};

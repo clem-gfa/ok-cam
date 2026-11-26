@@ -222,3 +222,26 @@ Auto-test sur données synthétiques (latence retrouvée, image abandonnée gér
   quelques images sur la réalité.
 - **Précision** : la fréquence annoncée par le WAV est 189 318 Hz (entier) pour 189 318,18 réels : le timecode du WAV dérive de 0,95 ppm
   (3,4 ms par heure) par rapport à l'horloge FPGA que suit le timecode vidéo.
+
+#### Champ de vision acoustique et mode « wide field »
+
+Le réseau est **plan** (64 micros omnidirectionnels, ouverture de 78 mm, espacement moyen au plus proche voisin 8,5 mm) : il peut pointer sur tout l'hémisphère
+avant, bien au-delà du champ de la caméra (IMX219 : 62,2° en horizontal ; 37,6° en vertical dans le mode 16:9 de l'application). Le mode
+« wide field » (case + limite ±45 / ±60 / ±75°) étend la carte autour de l'image : l'image est dessinée en petit au centre avec son cadre et un
+graticule en degrés. Calcul : 92 × 52 directions à ±60° (~35 ms par carte au lieu de ~8 ms, soit ~17 % d'un cœur à 5 cartes/s).
+
+Réponse spatiale du réseau (`tests/array_response.cpp`, onde plane, sans bruit, source à 0° ou hors axe en azimut) :
+
+| f | largeur à −3 dB à 0° | à 30° | à 60° | lobe secondaire / fantôme le plus fort dans l'hémisphère |
+|---|---|---|---|---|
+| 5 kHz | 53° | 68° | 65° | aucun |
+| 10 kHz | 26° | 30° | 50° | −16 à −22 dB |
+| 20 kHz | 12° | 14° | 29° | −11 à −16 dB |
+| 40 kHz | 6° | 7° | 13° | −9 dB (repliement spatial) |
+
+- Hors axe, le lobe s'élargit en azimut à peu près comme 1/cos θ (ouverture apparente réduite) ; il reste de la même largeur en élévation.
+- Un réseau plan ne distingue pas l'avant de l'arrière (la réponse ne dépend que des composantes dans le plan de la carte) : on suppose que le PCB et
+  le boîtier arrêtent les sons venant de derrière (micros à port arrière, caméra et ports du même côté). Non vérifié.
+- Au-delà du champ caméra, les lobes fantômes de la bande haute deviennent visibles (−9 dB à 40 kHz) : ils sont invisibles dans l'image seule.
+  À haute fréquence, un maximum loin de l'axe est plus incertain : le confirmer dans une bande plus basse.
+- Les directions rasantes (> 75°) sont très élargies et sensibles à tout le reste (réflexions sur la carte, câbles) : la limite du mode est ±75°.
