@@ -195,3 +195,11 @@ la carte avec baseline pointe la nouvelle source, +15 dB au-dessus de l'environn
 La baseline n'est valable que pour les réglages de sa mesure (bande, champ, flips, forme de l'image) : en changer un la
 supprime (message), il faut la refaire. Une marge plus haute réduit les fausses alarmes dues aux fluctuations du bruit (~±0,6 dB).
 La baseline n'est pas mémorisée d'une session à l'autre.
+
+### Aligner l'audio et la vidéo en post-traitement
+
+`Software/Cxx/scripts/align_audio_video.py SESSION` (Python, stdlib seule) : reconstruit la table « n° de début de trame vidéo → instant »
+à partir des CSV audio (chaque paquet porte le dernier début de trame vu), convertit `sof_count − latence` de chaque ligne de
+`<session>_video.csv` en instant FPGA puis en position dans le WAV (`first_frame + (T − ts)/(528 × décimation)`), et écrit
+`<session>_aligned.csv`. `--clap-frame K --clap-wav-seg S --clap-wav-sec T` calcule la latence à partir d'un clap visible et audible.
+Auto-test sur données synthétiques (latence retrouvée, image abandonnée gérée par le saut de `sof_count`).
