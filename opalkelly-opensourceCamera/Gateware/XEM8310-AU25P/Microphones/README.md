@@ -203,3 +203,22 @@ La baseline n'est pas mémorisée d'une session à l'autre.
 `<session>_video.csv` en instant FPGA puis en position dans le WAV (`first_frame + (T − ts)/(528 × décimation)`), et écrit
 `<session>_aligned.csv`. `--clap-frame K --clap-wav-seg S --clap-wav-sec T` calcule la latence à partir d'un clap visible et audible.
 Auto-test sur données synthétiques (latence retrouvée, image abandonnée gérée par le saut de `sof_count`).
+
+### Timecode commun audio / vidéo (application C++)
+
+- **WAV** : chaque segment porte un chunk BWF `bext` (EBU 3285) dont `TimeReference` = nombre d'échantillons du fichier entre
+  l'origine de l'horloge FPGA et son premier échantillon (`ts / (528 × décimation)`) ; l'audio commence donc à 714 octets (en-tête
+  RF64 + `bext`). Lu par ffprobe (`time_reference`), DaVinci Resolve, Reaper, Pro Tools... comme un timecode de départ.
+- **MP4** (H.264) : piste de timecode « tmcd » (`-timecode HH:MM:SS:FF`, 24 h cycliques) du **premier instant de la première image** sur la
+  même horloge FPGA, plus une métadonnée `comment` (fréquence d'horloge, n° et ticks du début de trame, latence, cadence écrite). Un
+  logiciel de montage cale audio et vidéo par timecode. MKV / AVI : métadonnée seulement.
+- **Cadence réelle** : la cadence écrite dans le fichier est mesurée sur les débuts de trame du FPGA (par exemple 29,970 et non 30),
+  sur les 8 premières images (≤ 0,4 s avant le début de l'encodage). Sans horloge audio (micros arrêtés) : cadence nominale, pas de timecode.
+- **Images abandonnées** (file de l'encodeur pleine) : remplacées par une copie de la précédente (jusqu'à 5 de suite), colonne `dup` = 1 du
+  CSV (le `sof_count` des copies continue) : la durée du fichier reste le temps réel. Les images perdues **avant** le recorder (PC qui ne lit
+  pas toutes les images) ne sont pas vues du fichier : saut de `sof_count` dans le CSV.
+- **Latence** : le timecode donne l'instant du début de trame de la première image moins `latence` périodes (réglage « Video delay » de
+  l'application, à calibrer une fois avec un clap, voir `scripts/align_audio_video.py`). Par défaut 0 : le timecode est alors en retard de
+  quelques images sur la réalité.
+- **Précision** : la fréquence annoncée par le WAV est 189 318 Hz (entier) pour 189 318,18 réels : le timecode du WAV dérive de 0,95 ppm
+  (3,4 ms par heure) par rapport à l'horloge FPGA que suit le timecode vidéo.

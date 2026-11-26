@@ -35,6 +35,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <deque>
 #include <filesystem>
 #include <fstream>
@@ -96,17 +97,23 @@ inline bool parseAudioPacket(const uint8_t* p, AudioPacketInfo& out) {
     return true;
 }
 
-// RF64 header (valid beyond 4 GiB): 64-channel 24-bit PCM, WAVE_FORMAT_EXTENSIBLE. 104 bytes.
-inline std::vector<uint8_t> buildWavHeader(uint64_t dataBytes, uint32_t sampleRate, int bytesPerSample = 3) {
+// RF64 header (valid beyond 4 GiB): 64-channel PCM (24 or 16 bit), WAVE_FORMAT_EXTENSIBLE, plus a BWF "bext" chunk (EBU 3285 / BWF v1)
+// that carries the position of the first sample on the FPGA clock: TimeReference = samples since the clock origin (the same origin
+// as the timecode written in the video file). Editors (DaVinci Resolve, Reaper, Pro Tools...) read it as a timecode and line the
+// audio up with a video that has the same one. Layout: RF64, ds64, fmt, bext, data; the audio starts at kWavHeaderBytes.
+constexpr std::size_t kWavBextBytes = 602;
+constexpr std::size_t kWavHeaderBytes = 104 + 8 + kWavBextBytes;          // 714
+inline std::vector<uint8_t> buildWavHeader(uint64_t dataBytes, uint32_t sampleRate, int bytesPerSample = 3, uint64_t timeReference = 0,
+                                           const std::string& originationDate = "", const std::string& originationTime = "") {
+    std::vector<uint8_t> h(kWavHeaderBytes, 0);
     const uint32_t frameBytes = uint32_t(kAudioChannels * bytesPerSample);
-    std::vector<uint8_t> h(104, 0);
     auto str = [&](std::size_t o, const char* s) { std::memcpy(&h[o], s, std::strlen(s)); };
     auto u16 = [&](std::size_t o, uint16_t v) { h[o] = uint8_t(v); h[o + 1] = uint8_t(v >> 8); };
     auto u32 = [&](std::size_t o, uint32_t v) { for (int i = 0; i < 4; i++) h[o + i] = uint8_t(v >> (8 * i)); };
     auto u64 = [&](std::size_t o, uint64_t v) { for (int i = 0; i < 8; i++) h[o + i] = uint8_t(v >> (8 * i)); };
     str(0, "RF64"); u32(4, 0xFFFFFFFFu); str(8, "WAVE");
     str(12, "ds64"); u32(16, 28);
-    u64(20, 4 + 36 + 48 + 8 + dataBytes);        // RIFF size
+    u64(20, 4 + 36 + 48 + (8 + kWavBextBytes) + 8 + dataBytes);   // RIFF size
     u64(28, dataBytes);
     u64(36, dataBytes / frameBytes);             // sample count
     u32(44, 0);
@@ -116,7 +123,17 @@ inline std::vector<uint8_t> buildWavHeader(uint64_t dataBytes, uint32_t sampleRa
     u16(72, 22); u16(74, uint16_t(8 * bytesPerSample)); u32(76, 0);        // extension size, valid bits, channel mask
     static const uint8_t pcm[16] = {1,0,0,0, 0,0, 0x10,0, 0x80,0, 0,0xAA,0, 0x38,0x9B,0x71};  // KSDATAFORMAT_SUBTYPE_PCM
     std::memcpy(&h[80], pcm, 16);
-    str(96, "data"); u32(100, 0xFFFFFFFFu);
+    // bext chunk: Description[256] Originator[32] OriginatorReference[32] OriginationDate[10] OriginationTime[8]
+    //             TimeReference (64 bit) Version(2) UMID[64] Reserved[190]
+    str(96, "bext"); u32(100, uint32_t(kWavBextBytes));
+    const std::size_t b = 104;
+    str(b, "okCameraApp CEA-DARWIN 64 channel PDM microphones, TimeReference = FPGA clock (99.96 MHz / 528 / decimation)");
+    str(b + 256, "CEA - DARWIN");
+    str(b + 256 + 32 + 32, originationDate.substr(0, 10).c_str());
+    str(b + 256 + 32 + 32 + 10, originationTime.substr(0, 8).c_str());
+    u64(b + 256 + 32 + 32 + 10 + 8, timeReference);
+    u16(b + 256 + 32 + 32 + 10 + 8 + 8, 1);                                  // BWF version 1
+    str(96 + 8 + kWavBextBytes, "data"); u32(96 + 8 + kWavBextBytes + 4, 0xFFFFFFFFu);
     return h;
 }
 
@@ -479,6 +496,8 @@ private:
         uint64_t frames = 0;              // input frames (device thread): segment length, CSV
         uint64_t outFrames = 0;           // frames written to the file (writer thread only): WAV header
         std::vector<std::string> csv;
+        uint64_t timeReference = 0;       // BWF bext: samples (at the file's rate) from the FPGA clock origin to the first sample
+        std::string bextDate, bextTime;
     };
     struct Recording {
         std::string dir, session;
@@ -509,7 +528,7 @@ private:
         const RecPtr rec = m_rec;
         if (!rec || recFailed(*rec)) return;
         try {
-            if (!rec->current) rec->current = openSegment(rec);
+            if (!rec->current) rec->current = openSegment(rec, h.ts);
             const SegPtr seg = rec->current;
             if (lostFrames > 0) {
                 // keep the file position proportional to time: silence in place of the lost packets
@@ -544,7 +563,7 @@ private:
         m_stats.recordedFrames += frames;
     }
 
-    SegPtr openSegment(const RecPtr& rec) {
+    SegPtr openSegment(const RecPtr& rec, uint64_t firstTs) {
         char name[64];
         std::snprintf(name, sizeof name, "_%03d", rec->segment);
         auto seg = std::make_shared<Segment>();
@@ -555,7 +574,17 @@ private:
         seg->chunk.assign(kAudioRecChunkBytes, 0);
         seg->csv.push_back("seq,ts,first_frame,video_frames,video_ts,lost_before");
         // placeholder header, rewritten at the end; written straight by the writer thread (it must not go through the converter)
-        std::vector<uint8_t> hdr = buildWavHeader(0, m_sampleRate / uint32_t(rec->format.decimation), rec->format.bytesPerSample());
+        seg->timeReference = firstTs / (uint64_t(kAudioTicksPerFrame) * uint64_t(rec->format.decimation));   // samples of the file since the clock origin
+        {
+            char d[16] = "", t[16] = "";
+            const std::time_t now = std::time(nullptr);
+            std::strftime(d, sizeof d, "%Y-%m-%d", std::localtime(&now));
+            std::strftime(t, sizeof t, "%H:%M:%S", std::localtime(&now));
+            seg->bextDate = d;
+            seg->bextTime = t;
+        }
+        std::vector<uint8_t> hdr = buildWavHeader(0, m_sampleRate / uint32_t(rec->format.decimation), rec->format.bytesPerSample(),
+                                                  seg->timeReference, seg->bextDate, seg->bextTime);
         post([this, rec, seg, hdr = std::move(hdr)]() {
             try {
                 if (!recFailed(*rec)) seg->sink->write(hdr.data(), hdr.size());
@@ -613,7 +642,8 @@ private:
             try {
                 if (recFailed(*rec)) { seg->sink->close(); return; }
                 const std::vector<uint8_t> hdr = buildWavHeader(seg->outFrames * uint64_t(rec->format.bytesPerFrame()),
-                                                                m_sampleRate / uint32_t(rec->format.decimation), rec->format.bytesPerSample());
+                                                                m_sampleRate / uint32_t(rec->format.decimation), rec->format.bytesPerSample(),
+                                                                seg->timeReference, seg->bextDate, seg->bextTime);
                 seg->sink->overwrite(0, hdr.data(), hdr.size());
                 seg->sink->close();
                 {

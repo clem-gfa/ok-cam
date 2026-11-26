@@ -2,6 +2,7 @@
 // resolution, abandon d'images quand l'encodeur est lent (sans jamais bloquer l'appelant), panne d'ecriture, repli sans ffmpeg.
 // Build : g++ -std=c++17 -I../src video_recorder_test.cpp -pthread -o video_recorder_test
 #include <cassert>
+#include <cmath>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
@@ -227,10 +228,129 @@ int main() {
         };
         uintmax_t big, small, half, thirds; std::string d1, d2, d3, d4;
         run(18, 100, 1, "q1", big, d1); run(35, 100, 1, "q2", small, d2); run(23, 50, 1, "q3", half, d3); run(23, 100, 3, "q4", thirds, d4);
+        {   // timecode, metadata and measured frame rate really reach the mp4 (read back with ffprobe)
+            const double TICKS = 99.96e6, fps = 29.97, period = TICKS / fps;
+            const uint64_t t0 = uint64_t(3725.4 * TICKS);                    // 01:02:05 + 0.4 s -> frame 12 of 30
+            const fs::path dir = tmpDir("tc");
+            VideoRecorder rec;
+            VideoRecorderOptions opt; opt.codec = "h264";
+            std::string why;
+            assert(rec.start(dir.string(), "okcam_tc", opt, why));
+            for (uint32_t k = 0; k < 24; k++) {
+                std::vector<uint8_t> f(320 * 180 * 3, uint8_t(k * 9));
+                VideoSync sy; sy.valid = true; sy.sofCount = 500 + k; sy.sofTs = t0 + uint64_t(period * k); sy.audioTs = sy.sofTs; sy.audioSeq = k;
+                rec.writeFrame(f.data(), 320, 180, sy);
+            }
+            rec.stop();
+            assert(rec.stats().error.empty() && rec.stats().timecode == "01:02:05:12");
+            const std::string mp4 = (dir / "okcam_tc_video.mp4").string();
+            auto probe = [&](const std::string& args) {
+                FILE* p = popen(("ffprobe -v error " + args + " \"" + mp4 + "\" 2>&1").c_str(), "r");
+                std::string out; char b[256]; while (p && fgets(b, sizeof b, p)) out += b; if (p) pclose(p); return out; };
+            const std::string tags = probe("-show_entries stream_tags=timecode:format_tags=comment -of default=nw=1");
+            const std::string rate = probe("-select_streams v:0 -show_entries stream=avg_frame_rate -of csv=p=0");
+            std::cout << "mp4: " << tags << "frame rate " << rate;
+            assert(tags.find("TAG:timecode=01:02:05:12") != std::string::npos);
+            assert(tags.find("fpga_tick_hz=99960000") != std::string::npos && tags.find("first_frame_sof=500;") != std::string::npos);
+            int num = 0, den = 1; std::sscanf(rate.c_str(), "%d/%d", &num, &den);
+            assert(std::fabs(double(num) / den - fps) < 0.01);                  // 29.97 and not 30
+            fs::remove_all(dir);
+        }
         std::cout << "h264 crf18 " << big << " B (" << d1 << ") crf35 " << small << " B  50% " << half << " B (" << d3 << ")  1/3 frames " << thirds << " B (" << d4 << ")\n";
         assert(small < big / 2);                                   // quality 35 is much smaller than 18
         assert(d1.rfind("320,180", 0) == 0 && d3.rfind("160,90", 0) == 0);   // 50 % picture: half the width and height
         assert(d4.find(",8") != std::string::npos);                // 24 frames / 3 = 8 recorded
+    }
+
+    // ---- time: measured frame rate, start timecode, metadata, dropped frames replaced by copies ----------------------------------------------------
+    {
+        struct Rec : IVideoSink {
+            std::atomic<int>* n; std::mutex* mx; std::vector<int>* sizes;
+            bool write(const uint8_t*, std::size_t b, std::string&) override { (*n)++; std::lock_guard<std::mutex> l(*mx); sizes->push_back(int(b)); return true; }
+            bool close(std::string&) override { return true; }
+            std::string path() const override { return "rec"; }
+        };
+        const double TICK = 99.96e6, realFps = 29.97, period = TICK / realFps;
+        const uint64_t t0 = uint64_t(123.5 * TICK);                    // the clock reads 00:02:03.5 at the first frame start
+        auto syncOf = [&](uint32_t k) { VideoSync s; s.valid = true; s.sofCount = 100 + k; s.sofTs = t0 + uint64_t(period * k); s.audioTs = s.sofTs + 5000; s.audioSeq = k; return s; };
+        {   // measured rate (29.97, not the nominal 30), timecode of the first frame, metadata
+            std::atomic<int> n{0}; std::mutex mx; std::vector<int> sizes;
+            double fpsSeen = 0; VideoEncodeSettings encSeen;
+            const fs::path dir = tmpDir("time");
+            VideoRecorder rec;
+            VideoRecorderOptions opt; opt.codec = "test"; opt.fps = 30; opt.latencyFrames = 0;
+            opt.sinkFactory = [&](const std::string&, int, int, double fps, const std::string&, const VideoEncodeSettings& e, std::string&) {
+                fpsSeen = fps; encSeen = e; auto s = std::make_unique<Rec>(); s->n = &n; s->mx = &mx; s->sizes = &sizes; return std::unique_ptr<IVideoSink>(std::move(s)); };
+            std::string why;
+            assert(rec.start(dir.string(), "okcam_time", opt, why));
+            const auto f = makeFrame(16, 16, 0);
+            for (uint32_t k = 0; k < 20; k++) rec.writeFrame(f.data(), 16, 16, syncOf(k));
+            rec.stop();
+            std::cout << "fps mesure " << fpsSeen << ", timecode " << encSeen.timecode << "\n" << encSeen.comment << "\n";
+            assert(std::fabs(fpsSeen - realFps) < 0.001);                       // measured on the frame starts
+            assert(encSeen.timecode == "00:02:03:15");                          // 123.5 s at 30 frames per timecode second
+            assert(encSeen.comment.find("fpga_tick_hz=99960000") != std::string::npos && encSeen.comment.find("first_frame_sof=100;") != std::string::npos);
+            assert(rec.stats().fps == fpsSeen && rec.stats().timecode == "00:02:03:15" && n == 20);
+            // latency: the first frame started 3 frame starts before the latest known one
+            VideoRecorder rec2; opt.latencyFrames = 3;
+            assert(rec2.start(dir.string(), "okcam_time2", opt, why));
+            for (uint32_t k = 0; k < 20; k++) rec2.writeFrame(f.data(), 16, 16, syncOf(k));
+            rec2.stop();
+            assert(encSeen.comment.find("first_frame_sof=97;") != std::string::npos && encSeen.comment.find("latency_frames=3") != std::string::npos);
+            assert(encSeen.timecode == "00:02:03:11");                          // 123.5 - 3 / 29.97 = 123.3999 s -> 0.3999 s = frame 11 of 30
+            fs::remove_all(dir);
+        }
+        {   // no audio timebase: nominal rate, no timecode, no waiting for the measurement
+            std::atomic<int> n{0}; std::mutex mx; std::vector<int> sizes; VideoEncodeSettings encSeen; double fpsSeen = 0;
+            const fs::path dir = tmpDir("notime");
+            VideoRecorder rec; VideoRecorderOptions opt; opt.codec = "test"; opt.fps = 30;
+            opt.sinkFactory = [&](const std::string&, int, int, double fps, const std::string&, const VideoEncodeSettings& e, std::string&) {
+                fpsSeen = fps; encSeen = e; auto s = std::make_unique<Rec>(); s->n = &n; s->mx = &mx; s->sizes = &sizes; return std::unique_ptr<IVideoSink>(std::move(s)); };
+            std::string why;
+            const auto t0w = std::chrono::steady_clock::now();
+            assert(rec.start(dir.string(), "okcam_nt", opt, why));
+            const auto f = makeFrame(16, 16, 0);
+            for (int k = 0; k < 3; k++) rec.writeFrame(f.data(), 16, 16, VideoSync());
+            rec.stop();
+            assert(std::chrono::duration<double>(std::chrono::steady_clock::now() - t0w).count() < 0.3);
+            assert(fpsSeen == 30.0 && encSeen.timecode.empty() && encSeen.comment.empty() && n == 3);
+            fs::remove_all(dir);
+        }
+        {   // dropped frames (queue full) are replaced by copies of the previous one: the CSV says which
+            struct SlowRec : IVideoSink {
+                std::atomic<int>* n;
+                bool write(const uint8_t*, std::size_t, std::string&) override { std::this_thread::sleep_for(std::chrono::milliseconds(20)); (*n)++; return true; }
+                bool close(std::string&) override { return true; }
+                std::string path() const override { return "slow"; }
+            };
+            std::atomic<int> n{0};
+            const fs::path dir = tmpDir("hold");
+            VideoRecorder rec; VideoRecorderOptions opt; opt.codec = "test"; opt.fps = 30; opt.maxQueuedBytes = 4u * 64 * 48 * 3; opt.holdDropped = 5;
+            opt.sinkFactory = [&](const std::string&, int, int, double, const std::string&, const VideoEncodeSettings&, std::string&) {
+                auto s = std::make_unique<SlowRec>(); s->n = &n; return std::unique_ptr<IVideoSink>(std::move(s)); };
+            std::string why;
+            assert(rec.start(dir.string(), "okcam_hold", opt, why));
+            const auto f = makeFrame(64, 48, 0);
+            for (uint32_t k = 0; k < 60; k++) { rec.writeFrame(f.data(), 64, 48, syncOf(k)); std::this_thread::sleep_for(std::chrono::milliseconds(2)); }
+            rec.stop();
+            const VideoStats st = rec.stats();
+            std::cout << "tenus: ecrites " << st.framesWritten << " (dont copies " << st.framesHeld << "), abandonnees " << st.framesDropped << "\n";
+            assert(st.framesDropped > 10 && st.framesHeld > 0 && st.framesHeld <= st.framesDropped && "values above");
+            assert(st.framesWritten == (60 - st.framesDropped) + st.framesHeld && uint64_t(n) == st.framesWritten);
+            std::ifstream csv(dir / "okcam_hold_video.csv");
+            std::string line; std::getline(csv, line);
+            assert(line == "frame,host_ms,audio_ts,sof_count,sof_ts,audio_seq,part,dup");
+            uint64_t dups = 0, rows = 0; long last = -1;
+            while (std::getline(csv, line)) {
+                std::vector<std::string> c; std::stringstream ss(line); std::string x; while (std::getline(ss, x, ',')) c.push_back(x);
+                assert(c.size() == 8 && std::stoul(c[0]) == rows);
+                rows++; if (c[7] == "1") dups++;
+                assert(std::stol(c[3]) >= last);                                 // sof_count never goes back; copies continue after the previous frame
+                last = std::stol(c[3]);
+            }
+            assert(rows == st.framesWritten && dups == st.framesHeld);
+            fs::remove_all(dir);
+        }
     }
 
     // ---- slow ffmpeg probe: start() does not wait for it (the application used to freeze for seconds on Windows) -------------------------

@@ -944,6 +944,13 @@ private:
                           "Width and height of the recorded video, as a share of the camera's", "rec/vscale", 0);
                 addChoice("Frame rate", m_vidRate, {"all frames", "1 of 2", "1 of 3", "1 of 6"},
                           "Record only one frame out of N", "rec/vrate", 0);
+                // frame starts between the start of a frame and the moment the PC reads it: only shifts the timecode written in the mp4
+                grid->Add(new wxStaticText(host, wxID_ANY, "Video delay"), 0, wxALIGN_CENTRE_VERTICAL);
+                m_vidLatency = new wxSpinCtrl(host, wxID_ANY, "", wxDefaultPosition, wxDefaultSize, wxSP_ARROW_KEYS, 0, 20,
+                                              std::atoi(recprefs::read("rec/vlat", "0").c_str()));
+                m_vidLatency->SetToolTip("Frames of latency between the start of a frame and the PC reading it. Calibrate once with a clap "
+                                         "(align_audio_video.py --clap-frame ...) and enter it here: the timecode of the mp4 is then exact.");
+                grid->Add(m_vidLatency, 1, wxEXPAND);
                 column->Add(grid, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, FromDIP(16));
             }
             column->Add(m_recVideoBtn, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, FromDIP(16));
@@ -1339,6 +1346,7 @@ private:
         if (m_vidQuality) recprefs::write("rec/vquality", std::to_string(m_vidQuality->GetSelection()));
         if (m_vidScale) recprefs::write("rec/vscale", std::to_string(m_vidScale->GetSelection()));
         if (m_vidRate) recprefs::write("rec/vrate", std::to_string(m_vidRate->GetSelection()));
+        if (m_vidLatency) recprefs::write("rec/vlat", std::to_string(m_vidLatency->GetValue()));
     }
     void toggleVideoRecording(bool on) {
         if (!m_worker) { m_recVideoBtn->SetValue(false); return; }
@@ -1357,6 +1365,7 @@ private:
             opt.x264Preset = "veryfast";
             opt.scalePercent = kScale[at(m_vidScale)];
             opt.frameDivider = kDiv[at(m_vidRate)];
+            opt.latencyFrames = m_vidLatency ? m_vidLatency->GetValue() : 0;
         }
         opt.ffmpegPath = recprefs::read("rec/ffmpeg");     // chosen earlier by the user; empty: PATH / usual install folders
         if (const char* c = std::getenv("OKCAM_VIDEO_CODEC")) opt.codec = c;     // auto | h264 | mjpeg | ffv1 | raw
@@ -1412,7 +1421,10 @@ private:
         } else if (st.armed || final) {
             t = wxString::Format("%s%s: %llu frames", final ? "Recorded" : "Recording", m_recVideoNote, (unsigned long long)st.framesWritten);
             if (st.framesDropped) t += wxString::Format(", %llu DROPPED (encoder/disk too slow)", (unsigned long long)st.framesDropped);
+            if (st.framesHeld) t += wxString::Format(" (%llu copies keep the timing)", (unsigned long long)st.framesHeld);
             t += "\n" + wxString::FromUTF8(st.encoder);
+            if (st.fps > 0) t += wxString::Format(" %.3f fps", st.fps);
+            if (!st.timecode.empty()) t += "\nTimecode " + wxString::FromUTF8(st.timecode);
             if (!st.path.empty()) t += "\n" + wxFileName(wxString::FromUTF8(st.path)).GetFullName();
         }
         m_recVideoInfo->SetLabel(t);
@@ -1718,6 +1730,7 @@ private:
     std::shared_ptr<okcli::RecordingSettings> m_recSettings = recprefs::load();
     wxTextCtrl* m_recPrefix = nullptr;
     wxChoice *m_vidQuality = nullptr, *m_vidScale = nullptr, *m_vidRate = nullptr;
+    wxSpinCtrl* m_vidLatency = nullptr;
     wxCheckBox* m_acChk = nullptr;
     wxChoice *m_acBand = nullptr, *m_acRange = nullptr;
     wxCheckBox *m_acFlipX = nullptr, *m_acFlipY = nullptr;

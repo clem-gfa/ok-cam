@@ -28,8 +28,8 @@ def read_csv(path):
 
 def wav_rate(path):
     with open(path, "rb") as f:
-        h = f.read(104)
-    return struct.unpack_from("<I", h, 60)[0]           # nSamplesPerSec du fmt (RF64 de 104 octets)
+        h = f.read(120)
+    return struct.unpack_from("<I", h, 60)[0]           # nSamplesPerSec du chunk fmt (le bext suit, l audio commence a 714 octets)
 
 
 class AudioIndex:

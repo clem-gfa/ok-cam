@@ -109,14 +109,25 @@ int main() {
             std::ifstream f(w, std::ios::binary);
             std::vector<uint8_t> buf((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
             assert(std::memcmp(&buf[0], "RF64", 4) == 0);
-            const uint64_t frames = (buf.size() - 104) / kAudioFrameBytes;
+            const uint64_t frames = (buf.size() - kWavHeaderBytes) / kAudioFrameBytes;
             const uint64_t ds = uint64_t(audioWord(&buf[0], 7)) | uint64_t(audioWord(&buf[0], 8)) << 32;
             assert(ds == frames * kAudioFrameBytes);
             assert(audioWord(&buf[0], 15) == 189318);
+            {   // BWF bext chunk: TimeReference = samples since the FPGA clock origin of the segment's first sample
+                assert(std::memcmp(&buf[96], "bext", 4) == 0 && audioWord(&buf[0], 25) == kWavBextBytes);
+                assert(std::memcmp(&buf[kWavHeaderBytes - 8], "data", 4) == 0);
+                const uint8_t* b = &buf[104 + 256 + 32 + 32 + 10 + 8];
+                const uint64_t timeRef = uint64_t(audioWord(b, 0)) | uint64_t(audioWord(b, 1)) << 32;
+                const uint64_t firstSample = g;                                     // samples before this segment, lost ones included
+                const uint64_t expect = (1000000ull + firstSample * 528) / 528;       // ts of the segment's first sample / 528
+                assert(timeRef == expect);
+                assert(std::string(reinterpret_cast<const char*>(&buf[104 + 256]), 12) == "CEA - DARWIN");
+                assert(buf[104 + 256 + 32 + 32 + 4] == '-' && buf[104 + 256 + 32 + 32 + 7] == '-');   // yyyy-mm-dd
+            }
             for (uint64_t i = 0; i < frames; i++, g++) {
                 const int seq = int(g / NS);
                 for (int c = 0; c < 64; c += 9) {
-                    const uint8_t* d = &buf[104 + i * kAudioFrameBytes + c * 3];
+                    const uint8_t* d = &buf[kWavHeaderBytes + i * kAudioFrameBytes + c * 3];
                     int32_t v = int32_t(d[0] | d[1] << 8 | d[2] << 16); v = (v << 8) >> 8;
                     const int32_t exp = isLost(seq) ? 0 : sampleValue(g, c);
                     if (v != exp) { std::cerr << "mismatch " << w << " frame " << i << " ch " << c << "\n"; return 1; }
@@ -175,7 +186,7 @@ int main() {
         drain(cap);
         cap.stopRecording();
         assert(writes < NPK / 20);
-        assert(fs::file_size(dir / "okcam_batch_000.wav") == 104 + uint64_t(NPK) * NS * kAudioFrameBytes);
+        assert(fs::file_size(dir / "okcam_batch_000.wav") == kWavHeaderBytes + uint64_t(NPK) * NS * kAudioFrameBytes);
         fs::remove_all(dir);
     }
 
@@ -287,7 +298,7 @@ int main() {
         for (const auto& w : wavs) {
             std::ifstream f(w, std::ios::binary);
             std::vector<uint8_t> buf((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-            const uint64_t frames = (buf.size() - 104) / uint64_t(fmt.bytesPerFrame());
+            const uint64_t frames = (buf.size() - kWavHeaderBytes) / uint64_t(fmt.bytesPerFrame());
             const uint64_t ds = uint64_t(audioWord(&buf[0], 7)) | uint64_t(audioWord(&buf[0], 8)) << 32;
             assert(ds == frames * uint64_t(fmt.bytesPerFrame()));                           // data size in the header
             assert(audioWord(&buf[0], 15) == 189318 / uint32_t(fmt.decimation));             // sample rate
@@ -295,7 +306,7 @@ int main() {
             if (fmt.decimation == 1 && w == wavs.front()) {                                  // 16 bit: the top 16 bits (rounded) of the 24-bit samples
                 for (uint64_t i = 0; i < frames; i += 7)
                     for (int c = 0; c < 64; c += 11) {
-                        const uint8_t* d = &buf[104 + i * 128 + c * 2];
+                        const uint8_t* d = &buf[kWavHeaderBytes + i * 128 + c * 2];
                         const int32_t v = int16_t(uint16_t(d[0] | d[1] << 8));
                         const double want = double(sampleValue(i, c)) / 256.0;
                         assert(std::fabs(double(v) - want) <= 0.5 + 1e-9);

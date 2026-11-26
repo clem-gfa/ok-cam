@@ -18,6 +18,13 @@
 //   raw   : headerless 8-bit RGB frames (.rgb24), no external program. ~190 MB/s at 1080p30: only for fast disks.
 // ffmpeg is looked up as `ffmpeg` (PATH) or the OKCAM_FFMPEG environment variable / VideoRecorderOptions::ffmpegPath.
 //
+// Time: the mp4 starts with a TIMECODE (a "tmcd" track, HH:MM:SS:FF) taken from the FPGA clock, the same origin as the BWF
+// TimeReference of the audio WAV files (AudioStream.h), so that an editor lines audio and video up by timecode. The frame rate
+// written in the file is the one MEASURED from the frame-start counter of the gateware (the camera clock is not exactly 30 Hz),
+// and a frame dropped because the encoder / disk could not keep up is replaced by a copy of the previous one (up to
+// `holdDropped` in a row, counted in VideoStats::framesHeld), so that the length of the file stays the real time. Frames lost
+// BEFORE the recorder (the PC not reading every frame) are not seen by the file: they show as jumps of sof_count in the CSV.
+//
 // Every recording also gets a CSV with one row per written frame (<session>_video.csv: frame, host_ms since the start,
 // and the FPGA timebase the audio side knew when the PC read the frame: latest audio packet timestamp, video frame-start
 // counter and timestamp) and a text file describing the format, so that the video can be aligned with the audio files
@@ -31,6 +38,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
@@ -75,6 +83,8 @@ struct VideoEncodeSettings {
     int crf = 20;
     std::string x264Preset = "ultrafast";
     int scalePercent = 100;
+    std::string timecode;       // "HH:MM:SS:FF" of the first frame on the FPGA clock (empty: none)
+    std::string comment;        // metadata written in the file (clock, first frame start...)
 };
 
 // Creates the sink of one file ("part"): `base` is the path without extension; `fps` is the rate of the frames written.
@@ -91,6 +101,11 @@ struct VideoRecorderOptions {
     std::string x264Preset = "ultrafast";       // ultrafast (light on the CPU) ... veryfast ... medium (smaller files, heavier)
     int scalePercent = 100;                     // picture size: 100, 75, 50, 25 ... (% of the width and of the height)
     int frameDivider = 1;                       // record 1 frame out of N (1 = all, 2 = half the frame rate...): all codecs
+    // Time (see the header comment)
+    double tickHz = 99.96e6;                    // FPGA clock of the VideoSync timestamps
+    int latencyFrames = 0;                      // the first frame started this many frame starts before the PC read it (calibrated once)
+    bool timecode = true;                       // write the start timecode + metadata (needs the audio timebase)
+    int holdDropped = 5;                        // copies of the previous frame inserted per run of dropped frames (0 = none)
     std::size_t maxQueuedBytes = kVideoDefaultMaxQueuedBytes;
     VideoSinkFactory sinkFactory;               // tests: custom sinks
 };
@@ -99,6 +114,9 @@ struct VideoStats {
     bool armed = false;               // recording requested (the file opens with the first frame)
     uint64_t framesWritten = 0;
     uint64_t framesDropped = 0;       // queue full: the encoder / disk could not keep up
+    uint64_t framesHeld = 0;          // copies of the previous frame written in place of dropped ones (the timeline stays right)
+    double   fps = 0;                 // rate written in the file (measured from the frame starts; the nominal one without audio timebase)
+    std::string timecode;             // start timecode of the first file ("" if none)
     int parts = 0;                    // files opened (a new one starts when the frame size changes)
     std::string encoder;              // "h264 (ffmpeg)", "raw", ...
     std::string path;                 // current output file
@@ -241,6 +259,8 @@ public:
         if (codec == "h264") enc = "-c:v libx264 -preset " + settings.x264Preset + " -crf " + std::to_string(crf) + " -pix_fmt yuv420p" + vf;
         else if (codec == "mjpeg") enc = "-c:v mjpeg -q:v " + std::to_string(std::max(2, std::min(31, 2 + (crf - 18) * 3 / 4))) + vf;   // crf 18 -> 2, 28 -> 9, 35 -> 14
         else enc = std::string("-c:v ffv1 -level 3") + vf;
+        if (!settings.timecode.empty() && codec == "h264") enc += " -timecode " + settings.timecode;       // mp4: "tmcd" track
+        if (!settings.comment.empty()) enc += " -metadata comment=\"" + settings.comment + "\"";
         char head[256];
         std::snprintf(head, sizeof head, " -hide_banner -loglevel warning -y -f rawvideo -pix_fmt rgb24 -video_size %dx%d -framerate %g -i - ",
                       w, h, fps);
@@ -357,6 +377,7 @@ public:
             m_probePending = probePending;
             m_stats = VideoStats();
             m_framesOffered = 0;
+            m_droppedSinceLast = 0;
             m_stats.armed = true;
             m_stats.encoder = m_codec == "raw" ? "raw RGB" : (m_codec + " (ffmpeg)");
             m_queue.clear();
@@ -384,11 +405,13 @@ public:
         std::unique_lock<std::mutex> l(m_mx);
         if (!m_armed) return false;
         if (m_opt.frameDivider > 1 && (m_framesOffered++ % uint64_t(m_opt.frameDivider)) != 0) return true;   // skipped on purpose, not a loss
-        if (m_queuedBytes + bytes > m_opt.maxQueuedBytes) { m_stats.framesDropped++; return false; }
+        if (m_queuedBytes + bytes > m_opt.maxQueuedBytes) { m_stats.framesDropped++; m_droppedSinceLast++; return false; }
         Item it;
         if (!m_pool.empty()) { it.data = std::move(m_pool.back()); m_pool.pop_back(); }
         it.data.assign(rgb, rgb + bytes);
         it.w = w; it.h = h; it.sync = sync;
+        it.droppedBefore = m_droppedSinceLast;
+        m_droppedSinceLast = 0;
         it.hostMs = std::chrono::duration<double, std::milli>(Clock::now() - m_startTime).count();
         m_queuedBytes += bytes;
         m_queue.push_back(std::move(it));
@@ -416,6 +439,7 @@ private:
         int w = 0, h = 0;
         VideoSync sync;
         double hostMs = 0;
+        int droppedBefore = 0;      // frames dropped by writeFrame() just before this one (queue full)
     };
 
     // Whether the encoders ffmpeg offers allow the requested codec. No silent fallback to raw RGB (~190 MB/s at 1080p30): if
@@ -451,11 +475,30 @@ private:
         int curW = 0, curH = 0, part = -1;
         std::ofstream csv;
         uint64_t frameNo = 0;
+        double sofRate = 0;                         // frame starts per second, measured on the first frames (0: unknown)
+        double writtenFps = m_opt.fps / std::max(1, m_opt.frameDivider);
+        bool measured = false;
+        Item prev;                                  // the last frame written (copied in place of dropped ones)
+        bool havePrev = false;
         auto closeSink = [&]() {
             if (!sink) return;
             std::string err;
             if (!sink->close(err) && !err.empty()) fail(err);
             sink.reset();
+        };
+        // one row of the CSV + the frame itself
+        auto writeOne = [&](const std::vector<uint8_t>& data, const VideoSync& sync, double hostMs, bool dup, int part_) {
+            std::string err;
+            if (!sink->write(data.data(), data.size(), err)) { fail(err.empty() ? "video write failed" : err); return false; }
+            csv << frameNo << ',' << hostMs << ',';
+            if (sync.valid) csv << sync.audioTs << ',' << sync.sofCount << ',' << sync.sofTs << ',' << sync.audioSeq;
+            else csv << ",,,";                                // no audio timebase: empty columns
+            csv << ',' << part_ << ',' << (dup ? 1 : 0) << '\n';
+            frameNo++;
+            std::lock_guard<std::mutex> l(m_mx);
+            m_stats.framesWritten++;
+            if (dup) m_stats.framesHeld++;
+            return true;
         };
         for (;;) {
             Item it;
@@ -477,12 +520,23 @@ private:
                     closeSink();
                     part++;
                     curW = it.w; curH = it.h;
+                    if (!measured) {                              // first file: measure the real frame rate before starting the encoder
+                        measured = true;
+                        sofRate = measureSofRate(it);
+                        if (sofRate > 0) writtenFps = sofRate / std::max(1, m_opt.frameDivider);
+                    }
+                    VideoEncodeSettings enc{m_opt.ffmpegPath, m_opt.crf, m_opt.x264Preset, m_opt.scalePercent, "", ""};
+                    std::string tc;
+                    if (m_opt.timecode && it.sync.valid) {
+                        tc = startTimecode(it.sync, sofRate, writtenFps);
+                        enc.timecode = tc;
+                        enc.comment = startComment(it.sync, sofRate, writtenFps);
+                    }
                     char suffix[16];
                     std::snprintf(suffix, sizeof suffix, part == 0 ? "" : "_p%02d", part);
                     const std::string base = (std::filesystem::path(m_dir) / (m_session + "_video" + suffix)).string();
                     std::string err;
-                    sink = m_opt.sinkFactory(base, curW, curH, m_opt.fps / std::max(1, m_opt.frameDivider), m_codec,
-                                             VideoEncodeSettings{m_opt.ffmpegPath, m_opt.crf, m_opt.x264Preset, m_opt.scalePercent}, err);
+                    sink = m_opt.sinkFactory(base, curW, curH, writtenFps, m_codec, enc, err);
                     if (!sink) {
                         fail(err.empty() ? "cannot open the video output" : err);
                     } else {
@@ -490,40 +544,89 @@ private:
                             std::lock_guard<std::mutex> l(m_mx);
                             m_stats.parts = part + 1;
                             m_stats.path = sink->path();
+                            m_stats.fps = writtenFps;
+                            if (part == 0) m_stats.timecode = tc;
                         }
-                        writeInfo(base, curW, curH);
+                        writeInfo(base, curW, curH, writtenFps, sofRate, tc);
                         if (!csv.is_open()) {
                             csv.open((std::filesystem::path(m_dir) / (m_session + "_video.csv")).string(), std::ios::trunc);
-                            csv << "frame,host_ms,audio_ts,sof_count,sof_ts,audio_seq,part\n";
+                            csv << "frame,host_ms,audio_ts,sof_count,sof_ts,audio_seq,part,dup\n";
                         }
                     }
                 }
                 if (sink) {
-                    std::string err;
-                    if (sink->write(it.data.data(), bytes, err)) {
-                        csv << frameNo << ',' << it.hostMs << ',';
-                        if (it.sync.valid) csv << it.sync.audioTs << ',' << it.sync.sofCount << ',' << it.sync.sofTs << ',' << it.sync.audioSeq;
-                        else csv << ",,,";                                // no audio timebase: empty columns
-                        csv << ',' << part << '\n';
-                        frameNo++;
-                        std::lock_guard<std::mutex> l(m_mx);
-                        m_stats.framesWritten++;
-                    } else {
-                        fail(err.empty() ? "video write failed" : err);
+                    // frames dropped just before this one (encoder / disk too slow): copies of the previous frame keep the timeline
+                    if (havePrev && it.droppedBefore > 0 && m_opt.holdDropped > 0 && prev.w == it.w && prev.h == it.h) {
+                        const int n = std::min(it.droppedBefore, m_opt.holdDropped);
+                        const double period = sofRate > 0 ? m_opt.tickHz / sofRate : m_opt.tickHz / std::max(1.0, m_opt.fps);
+                        for (int i = 1; i <= n && sink; i++) {
+                            VideoSync d = prev.sync;
+                            const uint64_t step = uint64_t(i) * uint64_t(std::max(1, m_opt.frameDivider));
+                            if (d.valid) { d.sofCount += uint32_t(step); d.sofTs += uint64_t(period * double(step)); }
+                            if (!writeOne(prev.data, d, prev.hostMs, true, part)) break;
+                        }
                     }
+                    if (sink) writeOne(it.data, it.sync, it.hostMs, false, part);
                 }
             }
             {
                 std::lock_guard<std::mutex> l(m_mx);
                 m_queuedBytes -= bytes;
-                if (m_pool.size() < 8) m_pool.push_back(std::move(it.data));
+                if (m_opt.holdDropped > 0) {                // keep this frame as "previous", recycle the older buffer
+                    if (havePrev && m_pool.size() < 8) m_pool.push_back(std::move(prev.data));
+                    prev = std::move(it);
+                    havePrev = true;
+                } else if (m_pool.size() < 8) {
+                    m_pool.push_back(std::move(it.data));
+                }
             }
         }
         closeSink();
         if (csv.is_open()) csv.close();
     }
 
-    void writeInfo(const std::string& base, int w, int h) {
+    // Frame starts per second from the first frames: the newest queued frame (after up to 400 ms / 8 frames of waiting) against
+    // `first`. Both carry (frame-start count, FPGA time of that frame start). 0 if there is no usable pair.
+    double measureSofRate(const Item& first) {
+        if (!first.sync.valid) return 0;                 // no audio timebase: nothing to measure, do not wait
+        std::unique_lock<std::mutex> l(m_mx);
+        // 8 frames, or as many as the queue can hold (large frames / small queue)
+        const std::size_t capacity = std::max<std::size_t>(2, m_opt.maxQueuedBytes / std::max<std::size_t>(1, first.data.size()));
+        const std::size_t want = std::min<std::size_t>(8, capacity - 1);
+        m_cv.wait_for(l, std::chrono::milliseconds(400), [&] { return m_stop || m_queue.size() >= want; });
+        const VideoSync* last = nullptr;
+        for (auto it = m_queue.rbegin(); it != m_queue.rend(); ++it) if (it->sync.valid) { last = &it->sync; break; }
+        if (!last || last->sofCount < first.sync.sofCount + 4 || last->sofTs <= first.sync.sofTs) return 0;
+        const double rate = m_opt.tickHz * double(last->sofCount - first.sync.sofCount) / double(last->sofTs - first.sync.sofTs);
+        return (rate > 0.5 * m_opt.fps && rate < 2.0 * m_opt.fps) ? rate : 0;     // anything else: the nominal rate
+    }
+
+    // Time of the first frame on the FPGA clock: its frame start is `latencyFrames` before the latest one the PC knew of.
+    double firstFrameSeconds(const VideoSync& s, double sofRate) const {
+        const double period = sofRate > 0 ? m_opt.tickHz / sofRate : m_opt.tickHz / std::max(1.0, m_opt.fps);
+        return (double(s.sofTs) - double(m_opt.latencyFrames) * period) / m_opt.tickHz;
+    }
+    std::string startTimecode(const VideoSync& s, double sofRate, double fps) const {
+        double sec = std::fmod(firstFrameSeconds(s, sofRate), 86400.0);     // timecode wraps at 24 h
+        if (sec < 0) sec += 86400.0;
+        const int base = std::max(1, int(std::lround(fps)));
+        long long whole = (long long)sec;
+        int ff = std::min(base - 1, int((sec - double(whole)) * base));
+        char b[32];
+        std::snprintf(b, sizeof b, "%02lld:%02lld:%02lld:%02d", whole / 3600, (whole / 60) % 60, whole % 60, ff);
+        return b;
+    }
+    std::string startComment(const VideoSync& s, double sofRate, double fps) const {
+        const double period = sofRate > 0 ? m_opt.tickHz / sofRate : m_opt.tickHz / std::max(1.0, m_opt.fps);
+        const long long firstTicks = (long long)(double(s.sofTs) - double(m_opt.latencyFrames) * period);
+        char b[400];
+        std::snprintf(b, sizeof b, "okCameraApp CEA-DARWIN; timecode=FPGA clock origin (same as the BWF TimeReference of the WAV files); "
+                      "fpga_tick_hz=%.0f; first_frame_sof=%lld; first_frame_ticks=%lld; latency_frames=%d; fps_written=%.6f",
+                      m_opt.tickHz, (long long)s.sofCount - m_opt.latencyFrames, firstTicks, m_opt.latencyFrames, fps);
+        return b;
+    }
+
+    void writeInfo(const std::string& base, int w, int h, double fps, double sofRate, const std::string& tc) {
         std::ofstream f(base + "_info.txt", std::ios::trunc);
         f << "okCameraApp video recording\n"
           << "file: " << m_stats.path << "\n"
@@ -532,7 +635,12 @@ private:
           << "encoder: " << m_stats.encoder << "\n"
           << "quality: crf " << m_opt.crf << ", x264 preset " << m_opt.x264Preset << " (h264); picture scaled to " << m_opt.scalePercent
           << "% (the size above is the CAMERA's, the file is smaller); 1 frame out of " << m_opt.frameDivider << " recorded\n"
-          << "nominal_fps: " << m_opt.fps / std::max(1, m_opt.frameDivider) << " (real timing: <session>_video.csv)\n"
+          << "nominal_fps: " << m_opt.fps / std::max(1, m_opt.frameDivider) << "\n"
+          << "fps_written: " << fps << (sofRate > 0 ? " (measured from the frame starts of the FPGA)" : " (nominal: no audio timebase)")
+          << " (per-frame timing: <session>_video.csv)\n"
+          << "timecode: " << (tc.empty() ? "none" : tc) << " (first frame, FPGA clock origin, same as the BWF TimeReference of the WAV files)\n"
+          << "latency_frames: " << m_opt.latencyFrames << " (frame starts between the start of the first frame and the PC reading it)\n"
+          << "dup column of the CSV: 1 = copy of the previous frame written in place of a frame dropped by the recorder\n"
           << "fpga_tick_hz: 99960000 (audio_ts / sof_ts columns of the CSV, and the ts columns of the audio CSVs)\n"
           << "sof_count: number of video frame starts the gateware had counted when the PC read the frame; the offset between\n"
           << "  a frame and its frame start is a constant pipeline latency (a few frames): calibrate it once with an event that\n"
@@ -545,6 +653,7 @@ private:
     std::vector<std::vector<uint8_t>> m_pool;       // recycled frame buffers (no allocation per frame)
     std::size_t m_queuedBytes = 0;
     VideoRecorderOptions m_opt;
+    int m_droppedSinceLast = 0;                 // frames dropped since the last one queued
     uint64_t m_framesOffered = 0;               // frames given to writeFrame since start (frameDivider)
     std::string m_dir, m_session, m_codec;
     std::shared_future<std::string> m_probe;   // ffmpeg encoder list still being probed (m_probePending)
