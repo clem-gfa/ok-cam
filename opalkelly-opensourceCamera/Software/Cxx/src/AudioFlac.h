@@ -13,9 +13,11 @@
 // receives its 8 channels as raw PCM on a pipe: FlacFanoutSink splits the interleaved 64-channel frames of AudioCapture into the
 // 8 groups. The CSV of the segment (<session>_000.csv) is the same as for WAV (first_frame = sample index in each of the 8 files).
 //
-// Size: FLAC removes what the noise floor does not use. Measured on 8 synthetic channels with a noise of ~12 bits rms: 57 % of
-// the PCM; real microphones will differ, compare file sizes. CPU: ~6 % of a core per 8-channel file at the default level
-// (~50 % of a core for the 8 files on a 2.1 GHz Xeon).
+// Size: FLAC removes what the noise floor does not use, and a long predictor removes what the decimation filter does not let through
+// (the band above ~80 kHz is almost empty). Measured on the repo's PDM chain model (8 channels, quiet scene), 24 bit: ffmpeg's level 5
+// gives 69.8 % of the PCM, level 8 67.3 %, and level 5 with a prediction order of 32 (levinson, one pass) 60.1 % for about the same
+// CPU (~75 % of a core for the 64 channels on a 2.1 GHz Xeon): that is the default here. WavPack, tried against it, stays at 70 %.
+// Real microphones will differ, compare file sizes.
 // The files carry Vorbis comments (time_reference = samples from the FPGA clock origin, fpga_tick_hz, channels...); editors do not
 // read a BWF TimeReference from FLAC, so use the CSV (scripts/align_audio_video.py) to line audio and video up.
 //
@@ -62,7 +64,10 @@ inline std::string ffmpegFlacProblem(const std::string& ffmpeg) {
 
 class FlacFanoutSink : public IAudioFileSink {
 public:
-    FlacFanoutSink(const AudioFlacParams& p, const std::string& ffmpeg, int level = 5) : m_bytes(p.bits / 8) {
+    // The encoder settings (ffmpeg options): level 5 with a 32nd-order predictor, see the header comment.
+    static const char* defaultEncoderArgs() { return "-compression_level 5 -lpc_type levinson -lpc_passes 1 -max_prediction_order 32"; }
+
+    FlacFanoutSink(const AudioFlacParams& p, const std::string& ffmpeg, const std::string& encoderArgs = defaultEncoderArgs()) : m_bytes(p.bits / 8) {
         if (p.bits != 16 && p.bits != 24) throw std::runtime_error("FLAC: 16 or 24 bits only");
         for (int g = 0; g < kFlacFiles; g++) {
             char name[32];
@@ -76,9 +81,10 @@ public:
                           g * kFlacChannelsPerFile + 1, (g + 1) * kFlacChannelsPerFile, (unsigned long long)p.timeReference,
                           p.originationDate.empty() ? "unknown" : p.originationDate.c_str());
             char head[200];
-            std::snprintf(head, sizeof head, " -hide_banner -loglevel warning -y -f %s -ar %u -ac 8 -i - -c:a flac -compression_level %d",
-                          p.bits == 24 ? "s24le" : "s16le", p.sampleRate, level);
-            const std::string cmd = video_detail::quote(ffmpeg) + head + tags + " " + video_detail::quote(m_paths[g]) + " 2> " + video_detail::quote(m_logs[g]);
+            std::snprintf(head, sizeof head, " -hide_banner -loglevel warning -y -f %s -ar %u -ac 8 -i - -c:a flac ",
+                          p.bits == 24 ? "s24le" : "s16le", p.sampleRate);
+            const std::string encArgs = encoderArgs;
+            const std::string cmd = video_detail::quote(ffmpeg) + head + encArgs + tags + " " + video_detail::quote(m_paths[g]) + " 2> " + video_detail::quote(m_logs[g]);
 #ifdef _WIN32
             m_pipe[g] = video_detail::openPipe(cmd, "wb");
 #else
@@ -128,9 +134,9 @@ private:
 };
 
 // Factory for AudioCapture::startRecording(..., format.flac = true, defaultAudioFlacFactory(ffmpegPath)).
-inline AudioFlacSinkFactory defaultAudioFlacFactory(const std::string& ffmpegPath = "", int level = 5) {
+inline AudioFlacSinkFactory defaultAudioFlacFactory(const std::string& ffmpegPath = "", const std::string& encoderArgs = FlacFanoutSink::defaultEncoderArgs()) {
     const std::string ffmpeg = video_detail::ffmpegPathOrDefault(ffmpegPath);
-    return [ffmpeg, level](const AudioFlacParams& p) -> std::unique_ptr<IAudioFileSink> { return std::make_unique<FlacFanoutSink>(p, ffmpeg, level); };
+    return [ffmpeg, encoderArgs](const AudioFlacParams& p) -> std::unique_ptr<IAudioFileSink> { return std::make_unique<FlacFanoutSink>(p, ffmpeg, encoderArgs); };
 }
 
 }  // namespace okcli

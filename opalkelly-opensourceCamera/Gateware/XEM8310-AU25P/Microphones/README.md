@@ -252,10 +252,24 @@ FLAC est sans perte et ne dépasse pas 8 canaux par flux : un segment de 60 s de
 (`<session>_000_ch01-08.flac` … `_ch57-64.flac`, le fichier k contient les micros 8k+1 à 8k+8 dans l'ordre), chacun produit par un processus
 `ffmpeg` (encodeur FLAC natif, niveau 5) qui reçoit ses 8 voies sur un tube (`src/AudioFlac.h`). Le CSV du segment est le même que pour le WAV
 (`first_frame` = indice d'échantillon dans chacun des 8 fichiers) ; la décimation et le passage à 16 bits se combinent avec FLAC.
-- **Place** : mesure sur 8 voies synthétiques (tonalité + bruit de ~12 bits eff.) : 53 à 57 % du PCM. Pour les vrais micros cela dépend de leur
-  plancher de bruit (surtout en ultrasons, où le bruit de mise en forme du sigma-delta monte) : comparer les tailles sur un vrai enregistrement.
-- **CPU** : environ 6 % d'un cœur par fichier de 8 voies (≈ 50 % d'un cœur pour les 8, Xeon 2,1 GHz) ; les niveaux 0 à 8 de FLAC donnent presque la même
-  taille (63 % au niveau 0, 57 % à partir de 3) : le niveau 5 est un bon compromis.
+- **Place et réglages** : comparaison sur le modèle de chaîne PDM du dépôt (8 voies, scène calme, 24 bits, 2 s ; ce n'est pas un vrai micro) :
+
+  | Encodeur | Taille / PCM | CPU pour 64 voies (1 cœur = 100 %) |
+  |---|---|---|
+  | ffmpeg FLAC niveau 5 (défaut ffmpeg) | 69,8 % | 55 % |
+  | ffmpeg FLAC niveau 8 | 67,3 % | 88 % |
+  | **ffmpeg FLAC niveau 5 + prédicteur d'ordre 32 (levinson, 1 passe) = défaut de l'appli** | **60,1 %** | 75 % |
+  | ffmpeg FLAC niveau 11 / 12 | 60,1 % | 210 % / 450 % |
+  | FLAC de référence `flac -8 -l 32 -b 8192` | 60,3 % | 200 % |
+  | WavPack (CLI) défaut / `-hh` / `-hhx6` | 70,4 % / 70,1 % / 69,9 % | 50 % / 70 % / 30 cœurs |
+  | WavPack 64 voies en un seul fichier | 70,2 % | 70 % |
+
+  L'ordre de prédiction 32 est ce qui compte : la bande au-dessus de ~80 kHz est presque vide (filtre de décimation), un long prédicteur en profite, pas WavPack
+  (décorrélateur plus court). Les fichiers sont lus par ffmpeg et par le décodeur de référence `flac -t` (l'ordre 32 sort du sous-ensemble « subset » du format :
+  tous les décodeurs libFLAC/ffmpeg l'acceptent, peut-être pas un lecteur matériel très ancien). Avec de vrais micros les chiffres seront autres (bruit
+  de fond, surtout en ultrasons) : enregistrer une fois en WAV et une fois en FLAC dans les mêmes conditions et comparer les tailles. Les niveaux 0 à 4 de
+  ffmpeg donnent 63 à 70 %, sans intérêt ; WavPack ne gagne que s'il faut un seul fichier de 64 voies.
+- **CPU** : ~75 % d'un cœur pour les 8 fichiers sur un Xeon 2,1 GHz (la mesure fluctue de ± 20 %).
 - **Vérifié** : aller-retour sans perte bit à bit avec un vrai ffmpeg, enregistrement complet par `AudioCapture` en 24 et 16 bits (3 segments, 24 fichiers,
   pas de WAV), refus clair si ffmpeg ou son encodeur FLAC manque.
 - **Pas de TimeReference BWF** dans FLAC : les éditeurs ne lisent pas de timecode des FLAC. Les fichiers portent des commentaires Vorbis

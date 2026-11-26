@@ -81,6 +81,11 @@ int main() {
         assert(info.find("channels=8") != std::string::npos && info.find("sample_rate=189318") != std::string::npos &&
                info.find("bits_per_raw_sample=24") != std::string::npos && info.find("TAG:time_reference=123456") != std::string::npos);
         assert(total < pcm.size());
+        if (std::system("flac --version > /dev/null 2>&1") == 0)            // the reference decoder (libFLAC) accepts the files too (32nd-order prediction)
+            for (int g = 0; g < 8; g++) {
+                char nm[64]; std::snprintf(nm, sizeof nm, "okcam_rt_000_ch%02d-%02d.flac", g * 8 + 1, g * 8 + 8);
+                assert(std::system(("flac -t -s \"" + (dir / nm).string() + "\" 2>/dev/null").c_str()) == 0);
+            }
         fs::remove_all(dir);
     }
     // ---- AudioCapture: segments, CSV, no WAV, 24 and 16 bit
