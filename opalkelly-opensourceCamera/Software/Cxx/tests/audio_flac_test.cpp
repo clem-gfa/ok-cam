@@ -88,6 +88,32 @@ int main() {
             }
         fs::remove_all(dir);
     }
+    // ---- the worst case for frame size: full-range 24-bit noise (incompressible, biggest frames) must be readable by ffmpeg's own FLAC reader
+    //      (a 16384-sample block, ffmpeg's default at these rates, made ffmpeg return no audio at all for such files)
+    {
+        const fs::path dir = tmpDir("noise");
+        const std::size_t N = 189318;
+        std::vector<uint8_t> pcm(N * 192);
+        std::mt19937 rng(11);
+        for (auto& b : pcm) b = uint8_t(rng());
+        {
+            AudioFlacParams p; p.base = (dir / "n_000").string(); p.sampleRate = 189318; p.bits = 24;
+            FlacFanoutSink sink(p, "ffmpeg");
+            for (std::size_t pos = 0; pos < N; pos += 4096) sink.write(&pcm[pos * 192], std::min<std::size_t>(4096, N - pos) * 192);
+            sink.close();
+        }
+        for (int g = 0; g < 8; g++) {
+            char nm[64]; std::snprintf(nm, sizeof nm, "n_000_ch%02d-%02d.flac", g * 8 + 1, g * 8 + 8);
+            const auto dec = decode(dir / nm);
+            assert(dec.size() == N * 8);                                              // ffmpeg reads every frame
+            for (std::size_t i = 0; i < N; i += 101) for (int k = 0; k < 8; k++) {
+                const uint8_t* d = &pcm[(i * 64 + std::size_t(g * 8 + k)) * 3];
+                const int32_t want = (int32_t(uint32_t(d[0]) | uint32_t(d[1]) << 8 | uint32_t(d[2]) << 16) << 8) >> 8;
+                assert((dec[i * 8 + std::size_t(k)] >> 8) == want);
+            }
+        }
+        fs::remove_all(dir);
+    }
     // ---- AudioCapture: segments, CSV, no WAV, 24 and 16 bit
     {
         struct Pipe : IAudioPipe {

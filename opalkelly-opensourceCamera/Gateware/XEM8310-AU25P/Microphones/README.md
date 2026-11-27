@@ -276,3 +276,23 @@ FLAC est sans perte et ne dépasse pas 8 canaux par flux : un segment de 60 s de
   (`time_reference`, `fpga_tick_hz`, micros contenus) ; l'alignement audio/vidéo passe par le CSV (`scripts/align_audio_video.py` lit la fréquence d'un
   WAV ou d'un FLAC).
 - Un lecteur affichera 7.1 (FL, FR, FC...) : c'est l'étiquette de canal que FLAC impose à 8 voies, sans rapport avec les micros.
+
+#### Fichiers FLAC « plats » ou vides : cause trouvée et corrigée (audit du 27/11)
+
+Constat : avec les réglages précédents (ffmpeg libre de choisir la taille de bloc), des fichiers FLAC enregistrés par l'application étaient lus
+**sans aucun son** (fichier vide, ou silence) par ffmpeg et les logiciels qui s'en servent, alors que libFLAC (`flac -t`, `flac -d`) les lisait
+parfaitement et bit à bit. Cause : à ces fréquences d'échantillonnage ffmpeg choisit des blocs de **16 384 échantillons** ; pour 8 voies de 24 bits une trame fait alors
+jusqu'à ~270 Ko et **le lecteur FLAC de ffmpeg ne rend rien pour de tels fichiers** (0 trame sur 378 636 dans le cas mesuré ; 12 288 échantillons passent, 16 384 et 32 768
+non). Les groupes de voies bruyants (trames les plus grosses) étaient touchés, les groupes calmes ou morts non : d'où « certains fichiers ». L'ancien test
+n'attrapait pas le défaut car son signal compressait assez pour rester sous le seuil. Correctif : `-frame_size 4096` (défaut libFLAC, trames < 100 Ko, +0,2 % de taille), et un test sur
+du bruit pleine échelle (le pire cas) relu par ffmpeg.
+
+- `scripts/check_flac.py DOSSIER` liste les FLAC que ffmpeg ne sait pas lire ; `--fix` les réencode en place (décodage libFLAC puis ffmpeg avec `-frame_size 4096`, original
+  conservé en `.orig.flac`, métadonnées reprises). Nécessite ffmpeg et le programme `flac`.
+- Audit de tout le flux (`tests/audio_record_audit.cpp`) : paquets → AudioCapture → WAV ou 8 FLAC, 24 / 16 bits, décimation ÷2, paquets perdus, 5 segments
+  de 0,6 s ; **toutes les voies de tous les segments** sont relues et comparées bit à bit au signal injecté (24 bits ; 16 bits à ±128), aucune voie plate. Le flux d'enregistrement
+  lui-même (découpage en blocs, segments, conversion, répartition des 64 voies sur 8 fichiers) est donc correct ; si un fichier lisible est réellement plat, la cause est en amont
+  (matériel ou configuration, voir ci-dessous).
+- Si un fichier se lit bien mais ne contient qu'un signal plat : (1) la voie était-elle plate dans l'affichage en direct (fenêtre Microphones) ? Si oui, la source est le matériel :
+  un groupe de 16 voies (2 fichiers FLAC) correspond à un tampon d'horloge `Clock_n` (voir `mic_map.md`), un fichier de 8 voies à 4 lignes PDM ; les lignes 5 à 32 sont sur les banques 86/87
+  alimentées par VIO3 (à régler à 1,8 V). (2) En 16 bits, un signal très faible (bruit de quelques dizaines de pas 24 bits) se réduit à 0 / ±1 : essayer 24 bits.

@@ -65,7 +65,11 @@ inline std::string ffmpegFlacProblem(const std::string& ffmpeg) {
 class FlacFanoutSink : public IAudioFileSink {
 public:
     // The encoder settings (ffmpeg options): level 5 with a 32nd-order predictor, see the header comment.
-    static const char* defaultEncoderArgs() { return "-compression_level 5 -lpc_type levinson -lpc_passes 1 -max_prediction_order 32"; }
+    // -frame_size 4096 is essential: without it ffmpeg picks 16384 samples per block at these sample rates, i.e. frames of up to ~270 KB for
+    // 8 channels x 24 bit, and ffmpeg's OWN FLAC reader (flac demuxer / parser) then returns no audio at all for such files (libFLAC reads
+    // them fine): every ffmpeg-based player or editor shows silence or an empty file, precisely for the noisy / loud channel groups.
+    // With 4096 (the libFLAC default) frames stay under ~100 KB and every decoder reads them; the cost is 0.2 % in size.
+    static const char* defaultEncoderArgs() { return "-compression_level 5 -lpc_type levinson -lpc_passes 1 -max_prediction_order 32 -frame_size 4096"; }
 
     FlacFanoutSink(const AudioFlacParams& p, const std::string& ffmpeg, const std::string& encoderArgs = defaultEncoderArgs()) : m_bytes(p.bits / 8) {
         if (p.bits != 16 && p.bits != 24) throw std::runtime_error("FLAC: 16 or 24 bits only");
