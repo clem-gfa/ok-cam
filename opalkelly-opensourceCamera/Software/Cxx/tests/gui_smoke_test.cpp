@@ -12,6 +12,7 @@
 #include <wx/wx.h>
 
 #include "../gui/AudioFrame.h"
+#include "../gui/EncoderFrame.h"
 #include "../gui/UserIoFrame.h"
 
 using namespace okcli;
@@ -112,6 +113,32 @@ int main(int argc, char** argv) {
         af->SetCounters(mc);
         wxYield();
         af->Destroy();
+
+        // ---- encoders window: rows of the encoders of two segments, queue, video line
+        {
+            auto mon = std::make_shared<EncoderMonitor>("segment 3", 3);
+            std::vector<std::string> names, paths;
+            for (int g = 0; g < 8; g++) { char n[16]; std::snprintf(n, sizeof n, "ch%02d-%02d", g * 8 + 1, g * 8 + 8); names.push_back(n); paths.push_back(""); }
+            mon->setRows(names, paths);
+            for (int g = 0; g < 8; g++) mon->addInput(std::size_t(g), 4000000 + std::size_t(g), g == 5 ? 400.0 : 20.0);
+            mon->setState(7, "error");
+            EncoderFrame::Sources src;
+            src.audio = [mon]() {
+                AudioCapture::WriterStatus w;
+                w.recording = true; w.queuedBytes = 160u << 20; w.queueLimit = 256u << 20; w.queuedSeconds = 2.4; w.encoders = {mon};
+                return w;
+            };
+            src.video = []() { VideoStats v; v.armed = true; v.framesWritten = 1234; v.framesDropped = 3; v.framesHeld = 2; v.queuedBytes = 50u << 20; v.queueLimit = 256u << 20; v.encoder = "h264 (ffmpeg)"; return v; };
+            EncoderFrame* ef = new EncoderFrame(nullptr, src);
+            ef->Show();
+            wxYield();
+            ef->UpdateNow();
+            assert(ef->List()->GetItemCount() == 8);
+            assert(ef->List()->GetItemText(7, 1) == "error" && ef->List()->GetItemText(0, 1) == "running");
+            assert(ef->QueueText().Contains("falling behind") && ef->QueueText().Contains("2.40 s"));
+            assert(ef->VideoText().Contains("1234 frames") && ef->VideoText().Contains("3 dropped") && ef->VideoText().Contains("2 copies"));
+            ef->Destroy();
+        }
 
         // ---- user I/O window ---------------------------------------------------------------------------------------------
         bool probed = false;

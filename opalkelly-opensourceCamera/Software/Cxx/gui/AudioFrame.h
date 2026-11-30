@@ -50,6 +50,7 @@ public:
     struct Actions {
         std::function<void()> start;    // ask the camera worker to reset + enable the microphones
         std::function<void()> stop;     // ask the camera worker to stop a recording and disable them
+        std::function<void()> showEncoders;   // open the Encoders window (optional)
     };
     // `rec`: prefix + folder of the recordings, shared with the main window (a private one is created when null)
     AudioFrame(wxWindow* parent, Actions actions, std::shared_ptr<okcli::RecordingSettings> rec = nullptr);
@@ -92,6 +93,7 @@ private:
     wxChoice* m_recRate = nullptr;
     wxChoice* m_recBits = nullptr;
     wxChoice* m_recContainer = nullptr;
+    wxButton* m_encBtn = nullptr;
     wxStaticText* m_recInfo = nullptr;
     okcli::MicCounters m_counters;
     bool m_haveCounters = false;

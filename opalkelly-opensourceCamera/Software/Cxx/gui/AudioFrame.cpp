@@ -137,6 +137,10 @@ AudioFrame::AudioFrame(wxWindow* parent, Actions actions, std::shared_ptr<okcli:
     m_recContainer->SetToolTip("FLAC is lossless and usually 40-60 % smaller than WAV: 64 channels are written as 8 files of 8 channels "
                                "(FLAC stops at 8 channels), through ffmpeg (about half a core of CPU). Needs ffmpeg.");
     bar2->Add(m_recContainer, 0, wxRIGHT, 10);
+    m_encBtn = new wxButton(root, wxID_ANY, "Encoders...");
+    m_encBtn->SetToolTip("Follow the background encoders (FLAC, video): state, CPU, queue");
+    m_encBtn->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { if (m_actions.showEncoders) m_actions.showEncoders(); });
+    bar2->Add(m_encBtn, 0, wxRIGHT, 10);
     m_recInfo = new wxStaticText(root, wxID_ANY, "");
     bar2->Add(m_recInfo, 0, wxALIGN_CENTRE_VERTICAL);
     col->Add(bar2, 0, wxLEFT | wxRIGHT | wxBOTTOM, 8);

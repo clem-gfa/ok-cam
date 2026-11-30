@@ -117,6 +117,8 @@ struct VideoStats {
     uint64_t framesWritten = 0;
     uint64_t framesDropped = 0;       // queue full: the encoder / disk could not keep up
     uint64_t framesHeld = 0;          // copies of the previous frame written in place of dropped ones (the timeline stays right)
+    uint64_t queuedBytes = 0;         // frames waiting for the encoder
+    uint64_t queueLimit = 0;          // frames are dropped above this
     double   fps = 0;                 // rate written in the file (measured from the frame starts; the nominal one without audio timebase)
     std::string timecode;             // start timecode of the first file ("" if none)
     int parts = 0;                    // files opened (a new one starts when the frame size changes)
@@ -171,40 +173,41 @@ public:
     FfmpegSink(const std::string& path, const std::string& logPath, int w, int h, double fps, const std::string& codec,
                const VideoEncodeSettings& settings)
         : m_path(path) {
-        const std::string& ffmpeg = settings.ffmpegPath;
         const int crf = std::max(0, std::min(51, settings.crf));
         // width and height: the requested share, rounded down to an even number (yuv420 needs it)
-        char vf[160];
-        std::snprintf(vf, sizeof vf, " -vf \"scale=trunc(iw*%g/2)*2:trunc(ih*%g/2)*2\"",
-                      std::max(1, std::min(100, settings.scalePercent)) / 100.0, std::max(1, std::min(100, settings.scalePercent)) / 100.0);
-        std::string enc;
-        if (codec == "h264") enc = "-c:v libx264 -preset " + settings.x264Preset + " -crf " + std::to_string(crf) + " -pix_fmt yuv420p" + vf;
-        else if (codec == "mjpeg") enc = "-c:v mjpeg -q:v " + std::to_string(std::max(2, std::min(31, 2 + (crf - 18) * 3 / 4))) + vf;   // crf 18 -> 2, 28 -> 9, 35 -> 14
-        else enc = std::string("-c:v ffv1 -level 3") + vf;
-        if (!settings.timecode.empty() && codec == "h264") enc += " -timecode " + settings.timecode;       // mp4: "tmcd" track
-        if (!settings.comment.empty()) enc += " -metadata comment=\"" + settings.comment + "\"";
-        char head[256];
-        std::snprintf(head, sizeof head, " -hide_banner -loglevel warning -y -f rawvideo -pix_fmt rgb24 -video_size %dx%d -framerate %g -i - ",
-                      w, h, fps);
-        const std::string cmd = quote(ffmpeg) + head + enc + " " + quote(path) + " 2> " + quote(logPath);
-#ifdef _WIN32
-        m_pipe = openPipe(cmd, "wb");      // binary: the frames must not be altered by newline translation
-#else
-        m_pipe = openPipe(cmd, "w");       // glibc popen() accepts only "r" / "w"
-#endif
-        if (!m_pipe) throw std::runtime_error("cannot start ffmpeg (" + ffmpeg + ")");
+        const double share = std::max(1, std::min(100, settings.scalePercent)) / 100.0;
+        char vf[96], size[32], rate[32];
+        std::snprintf(vf, sizeof vf, "scale=trunc(iw*%g/2)*2:trunc(ih*%g/2)*2", share, share);
+        std::snprintf(size, sizeof size, "%dx%d", w, h);
+        std::snprintf(rate, sizeof rate, "%g", fps);
+        std::vector<std::string> a = {"-hide_banner", "-loglevel", "warning", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24",
+                                      "-video_size", size, "-framerate", rate, "-i", "-"};
+        if (codec == "h264") for (const char* x : {"-c:v", "libx264", "-preset"}) a.push_back(x);
+        else if (codec == "mjpeg") for (const char* x : {"-c:v", "mjpeg"}) a.push_back(x);
+        else for (const char* x : {"-c:v", "ffv1", "-level", "3"}) a.push_back(x);
+        if (codec == "h264") {
+            for (const std::string& x : {settings.x264Preset, std::string("-crf"), std::to_string(crf), std::string("-pix_fmt"), std::string("yuv420p")}) a.push_back(x);
+        } else if (codec == "mjpeg") {
+            a.push_back("-q:v");
+            a.push_back(std::to_string(std::max(2, std::min(31, 2 + (crf - 18) * 3 / 4))));       // crf 18 -> 2, 28 -> 9, 35 -> 14
+        }
+        a.push_back("-vf");
+        a.push_back(vf);
+        if (!settings.timecode.empty() && codec == "h264") { a.push_back("-timecode"); a.push_back(settings.timecode); }   // mp4: "tmcd" track
+        if (!settings.comment.empty()) { a.push_back("-metadata"); a.push_back("comment=" + settings.comment); }
+        a.push_back(path);
+        std::string err;
+        if (!m_proc.start(settings.ffmpegPath, a, true, logPath, err)) throw std::runtime_error(err);
     }
     ~FfmpegSink() override { std::string e; close(e); }
     bool write(const uint8_t* rgb, std::size_t bytes, std::string& err) override {
-        if (!m_pipe) { err = "ffmpeg is not running"; return false; }
-        if (std::fwrite(rgb, 1, bytes, m_pipe) != bytes) { err = "ffmpeg stopped accepting frames (see the _ffmpeg.log file)"; return false; }
+        if (!m_proc.started()) { err = "ffmpeg is not running"; return false; }
+        if (!m_proc.write(rgb, bytes)) { err = "ffmpeg stopped accepting frames (see the _ffmpeg.log file)"; return false; }
         return true;
     }
     bool close(std::string& err) override {
-        if (!m_pipe) return true;
-        std::fflush(m_pipe);
-        const int rc = closePipe(m_pipe);      // waits for ffmpeg to finish the file
-        m_pipe = nullptr;
+        if (!m_proc.started()) return true;
+        const int rc = m_proc.finish();        // waits for ffmpeg to finish the file
         if (rc != 0) { err = "ffmpeg exited with an error (see the _ffmpeg.log file)"; return false; }
         return true;
     }
@@ -212,7 +215,7 @@ public:
 
 private:
     std::string m_path;
-    FILE* m_pipe = nullptr;
+    ChildProcess m_proc;
 };
 
 inline std::unique_ptr<IVideoSink> defaultSink(const std::string& base, int w, int h, double fps, const std::string& codec,
@@ -318,6 +321,8 @@ public:
         std::lock_guard<std::mutex> l(m_mx);
         VideoStats s = m_stats;
         s.armed = m_armed;
+        s.queuedBytes = uint64_t(m_queuedBytes);
+        s.queueLimit = uint64_t(m_opt.maxQueuedBytes);
         return s;
     }
 

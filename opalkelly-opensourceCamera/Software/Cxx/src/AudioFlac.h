@@ -25,6 +25,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -71,34 +72,44 @@ public:
     // With 4096 (the libFLAC default) frames stay under ~100 KB and every decoder reads them; the cost is 0.2 % in size.
     static const char* defaultEncoderArgs() { return "-compression_level 5 -lpc_type levinson -lpc_passes 1 -max_prediction_order 32 -frame_size 4096"; }
 
-    FlacFanoutSink(const AudioFlacParams& p, const std::string& ffmpeg, const std::string& encoderArgs = defaultEncoderArgs()) : m_bytes(p.bits / 8) {
+    // Starts the 8 encoders (ffmpeg processes without any window, below-normal priority). Throws if one cannot be started.
+    FlacFanoutSink(const AudioFlacParams& p, const std::string& ffmpeg, const std::string& encoderArgs = defaultEncoderArgs())
+        : m_bytes(p.bits / 8), m_monitor(p.monitor) {
         if (p.bits != 16 && p.bits != 24) throw std::runtime_error("FLAC: 16 or 24 bits only");
+        std::vector<std::string> names, paths;
         for (int g = 0; g < kFlacFiles; g++) {
             char name[32];
-            std::snprintf(name, sizeof name, "_ch%02d-%02d", g * kFlacChannelsPerFile + 1, (g + 1) * kFlacChannelsPerFile);
-            m_paths[g] = p.base + name + ".flac";
-            m_logs[g] = p.base + name + "_ffmpeg.log";
-            char tags[420];
-            std::snprintf(tags, sizeof tags,
-                          " -metadata comment=\"okCameraApp CEA-DARWIN; microphones %d-%d; time_reference is in samples from the FPGA clock origin; "
-                          "fpga_tick_hz=99960000\" -metadata time_reference=%llu -metadata date=%s -metadata encoded_by=\"CEA - DARWIN\"",
-                          g * kFlacChannelsPerFile + 1, (g + 1) * kFlacChannelsPerFile, (unsigned long long)p.timeReference,
-                          p.originationDate.empty() ? "unknown" : p.originationDate.c_str());
-            char head[200];
-            std::snprintf(head, sizeof head, " -hide_banner -loglevel warning -y -f %s -ar %u -ac 8 -i - -c:a flac ",
-                          p.bits == 24 ? "s24le" : "s16le", p.sampleRate);
-            const std::string encArgs = encoderArgs;
-            const std::string cmd = video_detail::quote(ffmpeg) + head + encArgs + tags + " " + video_detail::quote(m_paths[g]) + " 2> " + video_detail::quote(m_logs[g]);
-#ifdef _WIN32
-            m_pipe[g] = video_detail::openPipe(cmd, "wb");
-#else
-            m_pipe[g] = video_detail::openPipe(cmd, "w");
-#endif
-            if (!m_pipe[g]) {
-                closeAll();
-                throw std::runtime_error("cannot start ffmpeg for the FLAC files (" + ffmpeg + ")");
+            std::snprintf(name, sizeof name, "ch%02d-%02d", g * kFlacChannelsPerFile + 1, (g + 1) * kFlacChannelsPerFile);
+            names.push_back(name);
+            m_paths[g] = p.base + "_" + name + ".flac";
+            m_logs[g] = p.base + "_" + name + "_ffmpeg.log";
+            paths.push_back(m_paths[g]);
+        }
+        if (m_monitor) m_monitor->setRows(names, paths);
+        std::vector<std::string> tokens;                  // the encoder options, split on blanks
+        {
+            std::string cur;
+            for (char c : std::string(encoderArgs) + " ") { if (c == ' ') { if (!cur.empty()) tokens.push_back(cur); cur.clear(); } else cur += c; }
+        }
+        for (int g = 0; g < kFlacFiles; g++) {
+            std::vector<std::string> a = {"-hide_banner", "-loglevel", "warning", "-y", "-f", p.bits == 24 ? "s24le" : "s16le", "-ar", std::to_string(p.sampleRate),
+                                          "-ac", "8", "-i", "-", "-c:a", "flac"};
+            a.insert(a.end(), tokens.begin(), tokens.end());
+            a.push_back("-metadata");
+            a.push_back("comment=okCameraApp CEA-DARWIN; microphones " + std::to_string(g * kFlacChannelsPerFile + 1) + "-" + std::to_string((g + 1) * kFlacChannelsPerFile) +
+                        "; time_reference is in samples from the FPGA clock origin; fpga_tick_hz=99960000");
+            a.push_back("-metadata"); a.push_back("time_reference=" + std::to_string((unsigned long long)p.timeReference));
+            a.push_back("-metadata"); a.push_back("date=" + (p.originationDate.empty() ? std::string("unknown") : p.originationDate));
+            a.push_back("-metadata"); a.push_back("encoded_by=CEA - DARWIN");
+            a.push_back(m_paths[g]);
+            std::string err;
+            if (!m_proc[g].start(ffmpeg, a, true, m_logs[g], err)) {
+                if (m_monitor) m_monitor->setAllStates("error");
+                for (auto& pr : m_proc) pr.abort();
+                throw std::runtime_error("cannot start ffmpeg for the FLAC files: " + err);
             }
         }
+        m_lastCpu = Clock::now();
     }
     ~FlacFanoutSink() override { try { close(); } catch (...) {} }
 
@@ -106,35 +117,47 @@ public:
         const std::size_t frameBytes = std::size_t(kAudioChannels) * m_bytes;
         if (n % frameBytes != 0) throw std::runtime_error("FLAC: partial frame");
         flacSplitChannels(data, n / frameBytes, m_bytes, m_part);
-        for (int g = 0; g < kFlacFiles; g++)
-            if (!m_pipe[g] || std::fwrite(m_part[g].data(), 1, m_part[g].size(), m_pipe[g]) != m_part[g].size())
+        for (int g = 0; g < kFlacFiles; g++) {
+            const auto t0 = Clock::now();
+            const bool ok = m_proc[g].started() && m_proc[g].write(m_part[g].data(), m_part[g].size());
+            const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();     // waiting for this encoder (full pipe)
+            if (m_monitor) m_monitor->addInput(std::size_t(g), m_part[g].size(), ms);
+            if (!ok) {
+                if (m_monitor) m_monitor->setState(std::size_t(g), "error");
                 throw std::runtime_error("an ffmpeg FLAC encoder stopped accepting data (see " + m_logs[g] + ")");
+            }
+        }
+        if (m_monitor && std::chrono::duration<double>(Clock::now() - m_lastCpu).count() >= 1.0) {     // CPU use of the encoders, once a second
+            m_lastCpu = Clock::now();
+            for (int g = 0; g < kFlacFiles; g++) m_monitor->setCpu(std::size_t(g), m_proc[g].cpuSeconds());
+        }
     }
     void overwrite(uint64_t, const uint8_t*, std::size_t) override {}      // no header to patch: ffmpeg finalises the files
     void close() override {
         bool ok = true;
         std::string which;
         for (int g = 0; g < kFlacFiles; g++) {
-            if (!m_pipe[g]) continue;
-            std::fflush(m_pipe[g]);
-            const int rc = video_detail::closePipe(m_pipe[g]);         // waits until ffmpeg has finished the file
-            m_pipe[g] = nullptr;
+            if (!m_proc[g].started()) continue;
+            if (m_monitor) m_monitor->setState(std::size_t(g), "finishing");
+            const int rc = m_proc[g].finish();                           // waits until ffmpeg has finished the file
             std::error_code ec;
-            if (rc != 0) { ok = false; which = m_logs[g]; }
-            else if (std::filesystem::file_size(m_logs[g], ec) == 0) std::filesystem::remove(m_logs[g], ec);   // nothing to report
+            if (rc != 0) { ok = false; which = m_logs[g]; if (m_monitor) m_monitor->setState(std::size_t(g), "error"); }
+            else {
+                if (m_monitor) m_monitor->setState(std::size_t(g), "done");
+                if (std::filesystem::file_size(m_logs[g], ec) == 0) std::filesystem::remove(m_logs[g], ec);   // nothing to report
+            }
         }
         if (!ok) throw std::runtime_error("an ffmpeg FLAC encoder failed (see " + which + ")");
     }
 
 private:
-    void closeAll() {
-        for (int g = 0; g < kFlacFiles; g++)
-            if (m_pipe[g]) { video_detail::closePipe(m_pipe[g]); m_pipe[g] = nullptr; }
-    }
+    using Clock = std::chrono::steady_clock;
     int m_bytes;
-    FILE* m_pipe[kFlacFiles] = {nullptr};
+    std::shared_ptr<EncoderMonitor> m_monitor;
+    video_detail::ChildProcess m_proc[kFlacFiles];
     std::string m_paths[kFlacFiles], m_logs[kFlacFiles];
     std::vector<uint8_t> m_part[kFlacFiles];
+    Clock::time_point m_lastCpu;
 };
 
 // Factory for AudioCapture::startRecording(..., format.flac = true, defaultAudioFlacFactory(ffmpegPath)).

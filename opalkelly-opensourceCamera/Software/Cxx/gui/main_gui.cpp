@@ -48,6 +48,7 @@
 
 #include "AcousticCamera.h"
 #include "AudioFrame.h"
+#include "EncoderFrame.h"
 #include "GuiCameraBackend.h"
 #include "RgbViewport.h"
 #include "ObjectDetector.h"
@@ -965,6 +966,12 @@ private:
                 column->Add(grid, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, FromDIP(16));
             }
             column->Add(m_recVideoBtn, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, FromDIP(16));
+            {
+                auto* encBtn = new wxButton(host, wxID_ANY, "Encoders...");
+                encBtn->SetToolTip("Follow the background encoders (video, FLAC audio): state, CPU, queue");
+                encBtn->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { showEncoderFrame(); });
+                column->Add(encBtn, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, FromDIP(6));
+            }
             column->Add(m_recVideoInfo, 0, wxLEFT | wxRIGHT | wxTOP, FromDIP(16));
             m_recVideoBtn->Bind(wxEVT_TOGGLEBUTTON, [this](wxCommandEvent& e) { toggleVideoRecording(e.IsChecked()); });
             m_recSettings->persist = [this]() { saveRecordingPrefs(); };
@@ -1461,10 +1468,25 @@ private:
         if (!m_audioFrame) {
             m_audioFrame = new AudioFrame(this, {
                 [this]() { if (m_worker) m_worker->RequestAudioStart(); },
-                [this]() { if (m_worker) m_worker->RequestAudioStop(); }}, m_recSettings);
+                [this]() { if (m_worker) m_worker->RequestAudioStop(); },
+                [this]() { showEncoderFrame(); }}, m_recSettings);
         }
         m_audioFrame->Show();
         m_audioFrame->Raise();
+    }
+    // The Encoders window: background FLAC / video encoders (state, CPU, queue). Reads the recorders through callbacks.
+    void showEncoderFrame() {
+        if (!m_encFrame) {
+            EncoderFrame::Sources src;
+            src.audio = [this]() {
+                std::shared_ptr<okcli::AudioCapture> a = m_audioFrame ? m_audioFrame->Audio() : nullptr;
+                return a ? a->writerStatus() : okcli::AudioCapture::WriterStatus();
+            };
+            src.video = [this]() { return m_worker ? m_worker->Video().stats() : okcli::VideoStats(); };
+            m_encFrame = new EncoderFrame(this, std::move(src));
+        }
+        m_encFrame->Show();
+        m_encFrame->Raise();
     }
     void showUserIoFrame() {
         if (!m_ioFrame) {
@@ -1753,6 +1775,7 @@ private:
     wxTextCtrl* m_recPrefix = nullptr;
     wxChoice *m_vidQuality = nullptr, *m_vidScale = nullptr, *m_vidRate = nullptr;
     wxSpinCtrl* m_vidLatency = nullptr;
+    EncoderFrame* m_encFrame = nullptr;
     wxCheckBox* m_acChk = nullptr;
     wxChoice *m_acBand = nullptr, *m_acRange = nullptr;
     wxCheckBox *m_acFlipX = nullptr, *m_acFlipY = nullptr, *m_acWide = nullptr;

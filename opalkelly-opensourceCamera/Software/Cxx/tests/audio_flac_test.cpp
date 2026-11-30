@@ -155,6 +155,17 @@ int main() {
                 if (bits == 24) assert(got == want);
                 else assert(std::llabs(((long long)got << 8) - want) <= 128);           // rounded to 16 bit: within half a step (128) of the 24-bit value
             }
+            {   // the monitor of the Encoders window: the 3 segments, 8 encoders each, all done, with their sizes
+                const auto ws = cap.writerStatus();
+                assert(!ws.recording && ws.encoders.size() == 3);
+                for (const auto& m : ws.encoders) {
+                    const auto sn = m->snapshot();
+                    assert(sn.rows.size() == 8 && sn.finished && sn.title.rfind("segment ", 0) == 0);
+                    for (const auto& r : sn.rows) {
+                        assert(r.state == "done" && r.bytesIn > 5000 && r.bytesOut > 1000 && (r.bytesIn < 50000 || r.bytesOut < r.bytesIn) && r.name.rfind("ch", 0) == 0);
+                    }
+                }
+            }
             std::ifstream csv(dir / "okcam_cap_000.csv"); std::string line; std::getline(csv, line);
             assert(line == "seq,ts,first_frame,video_frames,video_ts,lost_before");
             fs::remove_all(dir);
@@ -165,6 +176,29 @@ int main() {
             try { cap.startRecording(fs::temp_directory_path().string(), "x", defaultAudioSinkFactory(), fmt); } catch (const std::invalid_argument&) { threw = true; }
             assert(threw);
             assert(!ffmpegFlacProblem("/nonexistent/ffmpeg").empty());
+        }
+        {   // the encoders cannot start (the sink is created by the writer thread): the recording stops with a clear error, nothing crashes
+            const fs::path dir = tmpDir("nostart");
+            Pipe pipe;
+            for (std::size_t q = 0; q < 50; q++) {
+                std::vector<uint8_t> p(kAudioPacketBytes, 0);
+                auto put32 = [&](std::size_t w, uint32_t x) { for (int i = 0; i < 4; i++) p[4 * w + std::size_t(i)] = uint8_t(x >> (8 * i)); };
+                put32(0, kAudioMagic); put32(1, uint32_t(q)); put32(4, uint32_t(NS));
+                pipe.q.push_back(std::move(p));
+            }
+            AudioCapture cap(pipe);
+            cap.reset();
+            AudioRecordFormat fmt; fmt.flac = true;
+            cap.startRecording(dir.string(), "x", defaultAudioSinkFactory(), fmt, defaultAudioFlacFactory("/nonexistent/ffmpeg"));
+            while (cap.pump() > 0) {}
+            cap.stopRecording();
+            assert(cap.recordError().find("cannot start") != std::string::npos);
+            const auto ws = cap.writerStatus();
+            assert(ws.encoders.size() == 1);
+            const auto sn = ws.encoders[0]->snapshot();
+            assert(sn.rows.size() == 8 && sn.finished);                                          // 8 rows, all in error: the Encoders window shows it
+            for (const auto& r : sn.rows) assert(r.state == "error");
+            fs::remove_all(dir);
         }
     }
     std::cout << "TOUS LES TESTS OK\n";

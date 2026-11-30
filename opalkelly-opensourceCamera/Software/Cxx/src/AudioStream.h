@@ -49,6 +49,7 @@
 #include <vector>
 
 #include "AudioConvert.h"
+#include "EncoderMonitor.h"
 
 namespace okcli {
 
@@ -169,6 +170,7 @@ struct AudioFlacParams {
     int bits = 24;                 // 16 or 24
     uint64_t timeReference = 0;    // samples from the FPGA clock origin to the first sample (as the BWF bext of the WAV files)
     std::string originationDate, originationTime;
+    std::shared_ptr<EncoderMonitor> monitor;   // the sink reports what each encoder does here (may be null)
 };
 using AudioFlacSinkFactory = std::function<std::unique_ptr<IAudioFileSink>(const AudioFlacParams&)>;
 
@@ -366,8 +368,14 @@ public:
         rec->dir = dir;
         rec->session = session;
         rec->factory = std::move(factory);
+        {
+            std::lock_guard<std::mutex> l(m_monMx);
+            m_monitors.clear();                          // a new recording: forget the encoders of the previous one
+        }
         rec->format = format;
         rec->flacFactory = std::move(flacFactory);
+        // FLAC: the encoders (8 processes) take a moment to start and may lag a little: more room before giving up (7 s of audio)
+        if (format.flac) rec->queueLimit = 4 * kAudioRecMaxQueuedBytes;
         if (!format.isCopy()) rec->converter = std::make_unique<AudioConverter>(format);
         {
             std::lock_guard<std::mutex> l(m_mx);
@@ -403,6 +411,30 @@ public:
     std::string recordError() const {
         std::lock_guard<std::mutex> l(m_mx);
         return m_recordError;
+    }
+
+    // ---- what the writer thread and the encoders are doing (for the Encoders window) ----------------------------------------------
+    struct WriterStatus {
+        bool recording = false;
+        std::size_t queuedBytes = 0;       // audio waiting for the writer thread / the encoders (copied out of the acquisition buffers)
+        std::size_t queueLimit = 0;        // the recording stops with an error above this
+        double queuedSeconds = 0;          // the same in seconds of audio
+        std::vector<std::shared_ptr<EncoderMonitor>> encoders;   // newest last: the current segment and the ones still being closed
+    };
+    WriterStatus writerStatus() const {
+        WriterStatus w;
+        {
+            std::lock_guard<std::mutex> l(m_recMx);
+            if (m_rec) {
+                w.recording = !recFailed(*m_rec);
+                w.queuedBytes = m_rec->queuedBytes.load();
+                w.queueLimit = m_rec->queueLimit;
+                w.queuedSeconds = double(w.queuedBytes) / (double(m_sampleRate) * kAudioFrameBytes);
+            }
+        }
+        std::lock_guard<std::mutex> l(m_monMx);
+        w.encoders.assign(m_monitors.begin(), m_monitors.end());
+        return w;
     }
 
     // ---- display ------------------------------------------------------------------------------------------------
@@ -518,6 +550,7 @@ private:
         AudioSinkFactory factory;
         AudioRecordFormat format;
         AudioFlacSinkFactory flacFactory;
+        std::size_t queueLimit = kAudioRecMaxQueuedBytes;   // more than this waiting for the writer thread / encoders: the recording stops
         std::unique_ptr<AudioConverter> converter;   // writer thread only; null = copy
         int segment = 0;
         std::shared_ptr<Segment> current;
@@ -606,7 +639,22 @@ private:
             p.timeReference = seg->timeReference;
             p.originationDate = seg->bextDate;
             p.originationTime = seg->bextTime;
-            seg->sink = rec->flacFactory(p);
+            p.monitor = std::make_shared<EncoderMonitor>("segment " + std::to_string(rec->segment), rec->segment);
+            {
+                std::lock_guard<std::mutex> l(m_monMx);
+                m_monitors.push_back(p.monitor);
+                while (m_monitors.size() > 3) m_monitors.pop_front();
+            }
+            // The 8 ffmpeg processes are started by the WRITER thread (a few hundred ms, more with an antivirus): the acquisition thread
+            // goes on filling the queue meanwhile. The chunks of this segment come after this task in the queue.
+            post([this, rec, seg, p]() {
+                try {
+                    if (!recFailed(*rec)) seg->sink = rec->flacFactory(p);
+                } catch (const std::exception& e) {
+                    if (p.monitor) p.monitor->setAllStates("error");
+                    failRecording(*rec, e.what());
+                }
+            });
             return seg;
         }
         // placeholder header, rewritten at the end; written straight by the writer thread (it must not go through the converter)
@@ -639,7 +687,7 @@ private:
         std::vector<uint8_t> buf(seg->chunk.begin(), seg->chunk.begin() + std::ptrdiff_t(seg->chunkLen));
         seg->chunkLen = 0;
         const std::size_t queued = rec->queuedBytes.fetch_add(buf.size()) + buf.size();
-        if (queued > kAudioRecMaxQueuedBytes) {
+        if (queued > rec->queueLimit) {
             rec->queuedBytes.fetch_sub(buf.size());
             failRecording(*rec, "disk write queue overflow: the disk cannot keep up with the audio");
             return;
@@ -647,7 +695,9 @@ private:
         post([this, rec, seg, buf = std::move(buf)]() {
             try {
                 if (!recFailed(*rec)) {
-                    if (!rec->converter) {
+                    if (!seg->sink) {
+                        // creation failed: the recording is already marked as failed
+                    } else if (!rec->converter) {
                         seg->sink->write(buf.data(), buf.size());
                         seg->outFrames += buf.size() / kAudioFrameBytes;
                     } else {
@@ -667,6 +717,7 @@ private:
     void postFinalize(const RecPtr& rec, const SegPtr& seg) {
         post([this, rec, seg]() {
             try {
+                if (!seg->sink) return;                                       // the sink could not be created (see the recording error)
                 if (recFailed(*rec)) { seg->sink->close(); return; }
                 if (!seg->flac) {
                     const std::vector<uint8_t> hdr = buildWavHeader(seg->outFrames * uint64_t(rec->format.bytesPerFrame()),
@@ -835,6 +886,8 @@ private:
 
     mutable std::mutex m_recMx;           // m_rec and the device thread's use of it
     RecPtr m_rec;
+    mutable std::mutex m_monMx;           // m_monitors
+    std::deque<std::shared_ptr<EncoderMonitor>> m_monitors;   // the last segments' encoder monitors (FLAC)
 
     std::mutex m_wMx;
     std::condition_variable m_wCv, m_wIdleCv;

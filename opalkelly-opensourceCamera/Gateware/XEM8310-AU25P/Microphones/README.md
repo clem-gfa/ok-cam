@@ -296,3 +296,17 @@ du bruit pleine échelle (le pire cas) relu par ffmpeg.
 - Si un fichier se lit bien mais ne contient qu'un signal plat : (1) la voie était-elle plate dans l'affichage en direct (fenêtre Microphones) ? Si oui, la source est le matériel :
   un groupe de 16 voies (2 fichiers FLAC) correspond à un tampon d'horloge `Clock_n` (voir `mic_map.md`), un fichier de 8 voies à 4 lignes PDM ; les lignes 5 à 32 sont sur les banques 86/87
   alimentées par VIO3 (à régler à 1,8 V). (2) En 16 bits, un signal très faible (bruit de quelques dizaines de pas 24 bits) se réduit à 0 / ±1 : essayer 24 bits.
+
+### Encodeurs en tâche de fond et fenêtre « Encoders » (application C++)
+
+- **Plus de fenêtres de terminal** : `popen()` passait par `cmd.exe`, d'où une console par ffmpeg (8 à chaque segment FLAC, plus la vidéo). Les encodeurs sont maintenant lancés par
+  `ChildProcess` (`src/FfmpegUtil.h`) : sans shell, **sans fenêtre** (`CreateProcess` + `CREATE_NO_WINDOW` sous Windows, `posix_spawn` ailleurs), en **priorité inférieure à la normale**,
+  stdin = tube, stdout ignoré, stderr dans un fichier `…_ffmpeg.log` (supprimé s'il est vide). Les arguments sont passés tels quels (plus de problème de guillemets ni de `;`).
+  Le sondage de ffmpeg au démarrage (`ffmpeg -encoders`) est silencieux aussi. Testé : lancement, tube de 3 Mo, codes de sortie, enfant absent ou mort (pas de SIGPIPE), absence de
+  fuite de descripteurs entre enfants (`tests/child_process_test.cpp`). Le code Windows compile (mingw) mais **n'a pas été exécuté**.
+- **Démarrage hors du thread d'acquisition** : les 8 processus d'un segment FLAC sont créés par le thread d'écriture (quelques centaines de ms, davantage avec un antivirus) ; l'acquisition
+  continue de remplir la file entre-temps (limite FLAC portée à 256 Mio ≈ 7 s d'audio). Avant, ce démarrage bloquait le thread d'acquisition et perdait des paquets à chaque segment.
+- **Fenêtre « Encoders... »** (boutons dans la colonne de réglages et dans la fenêtre Microphones) : file d'attente audio en Mo, en secondes d'audio et en % de la limite (avertissement au-delà de 50 %),
+  et une ligne par encodeur FLAC (8 par segment, plus ceux du segment précédent qui finissent) : état (starting / running / finishing / done / error), PCM reçu, taille du fichier, rapport
+  taille/PCM, **CPU** de chaque processus (Windows et Linux) et **« Writer waiting »** = part du temps pendant laquelle l'enregistreur a dû attendre cet encodeur parce que son tube était plein
+  (~100 % partout : les encodeurs ne suivent pas) ; pour la vidéo : images écrites / abandonnées / copies et remplissage de la file.
